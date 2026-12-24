@@ -214,39 +214,48 @@ pub fn origin_of(url: &str) -> Option<String> {
     ["http", "https"].contains(&scheme).then(|| format!("{scheme}://{host}"))
 }
 
+/// Request with "#" for parts of the path that are only a number. Those are ids, which differ between copies of a site.
+fn without_ids(key: &str) -> String {
+    key.split('/').map(|p| if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) { "#" } else { p }).collect::<Vec<_>>().join("/")
+}
+
 /// Differences between runs of one macro on two addresses.
 pub fn differences(a: &Seen, b: &Seen, a_site: &str, b_site: &str) -> Vec<Row> {
     let mut rows = vec![];
     let result = |s: &Seen| if s.error.is_empty() { format!("worked in {:.1} s", s.took.as_secs_f64()) } else { format!("stopped. {}", s.error) };
     rows.push(Row::new("Result", format!("A {}\nB {}", result(a), result(b)), a.error.is_empty() != b.error.is_empty()));
-    let mut only = |name: &str, x: Vec<String>, y: Vec<String>| {
+    let mut only = |name: &str, x: Vec<String>, y: Vec<String>, same: fn(&str) -> String| {
         for (side, mine, other) in [("A", &x, &y), ("B", &y, &x)] {
-            for v in mine.iter().filter(|v| !other.iter().any(|o| plain(o) == plain(v))).take(30) {
+            for v in mine.iter().filter(|v| !other.iter().any(|o| same(o) == same(v))).take(30) {
                 rows.push(Row::new(format!("Only on {side}: {v}"), name, true));
             }
         }
     };
-    only("Text at the end", a.last.clone(), b.last.clone());
-    only("Error in the page", a.errors.clone(), b.errors.clone());
+    only("Text at the end", a.last.clone(), b.last.clone(), plain);
+    only("Error in the page", a.errors.clone(), b.errors.clone(), plain);
     // Requests to the site itself are the same request on both sides.
     let list = |s: &Seen, site: &str| {
         let mut all: BTreeMap<String, Vec<Request>> = BTreeMap::new();
         for r in &s.requests {
-            all.entry(r.key.replacen(&format!(" {site}/"), " /", 1)).or_default().push(r.clone());
+            all.entry(without_ids(&r.key.replacen(&format!(" {site}/"), " /", 1))).or_default().push(r.clone());
         }
         all
     };
     let (ra, rb) = (list(a, a_site), list(b, b_site));
-    only("Request", ra.keys().cloned().collect(), rb.keys().cloned().collect());
+    only("Request", ra.keys().cloned().collect(), rb.keys().cloned().collect(), str::to_string);
     for (key, x) in &ra {
         let Some(y) = rb.get(key) else { continue };
         let shown = |status: u64| if status == 0 { "nothing".into() } else { status.to_string() };
-        if let (Some(sx), Some(sy)) = (x[0].status, y[0].status) && sx != sy {
-            rows.push(Row::new(key, format!("A answers {}, B answers {}", shown(sx), shown(sy)), true));
-        } else if x.len() != y.len() {
+        let answers = x.iter().zip(y).enumerate().find_map(|(i, (x, y))| Some((i, x.status?, y.status?)).filter(|(_, x, y)| x != y));
+        if let Some((i, sx, sy)) = answers {
+            let time = if i > 0 { format!("Time {}: ", i + 1) } else { String::new() };
+            rows.push(Row::new(key, format!("{time}A answers {}, B answers {}", shown(sx), shown(sy)), true));
+        }
+        if x.len() != y.len() {
             rows.push(Row::new(key, format!("A sends it {} times, B {} times", x.len(), y.len()), true));
         }
-        let (ta, tb) = (x[0].took, y[0].took);
+        let slowest = |r: &[Request]| r.iter().fold(0.0, |max: f64, r| max.max(r.took));
+        let (ta, tb) = (slowest(x), slowest(y));
         if (ta - tb).abs() > 0.3 && ta.max(tb) > 2.0 * ta.min(tb) {
             rows.push(Row::new(key, format!("A takes {ta:.1} s, B takes {tb:.1} s"), false));
         }
@@ -422,6 +431,12 @@ mod tests {
         assert!(text.contains(&"Only on A: Old | Text at the end".into()) && text.contains(&"Only on B: New | Text at the end".into()), "{text:?}");
         assert!(text.contains(&"Only on A: GET /x | Request".into()) && text.contains(&"GET /list | A answers 200, B answers 404".into()), "{text:?}");
         assert!(!text.iter().any(|t| t.contains("Total")), "numbers do not count");
+        let two = |x: &[(&str, u64)], y: &[(&str, u64)]| differences(&seen(&[], x), &seen(&[], y), "http://a", "https://b.com")[1..]
+            .iter().map(|r| format!("{} | {}", r.text, r.note)).collect::<Vec<_>>();
+        assert_eq!(two(&[("GET http://a/v1/x", 200)], &[("GET https://b.com/v2/x", 200)]), ["Only on A: GET /v1/x | Request", "Only on B: GET /v2/x | Request"]);
+        assert_eq!(two(&[("GET http://a/order/17", 200)], &[("GET https://b.com/order/9", 404)]), ["GET /order/# | A answers 200, B answers 404"]);
+        assert_eq!(two(&[("GET http://a/x", 200), ("GET http://a/x", 200)], &[("GET https://b.com/x", 200), ("GET https://b.com/x", 500)]),
+            ["GET /x | Time 2: A answers 200, B answers 500"]);
         assert_eq!(differences(&a, &a, "http://a", "http://a")[1].text, "No differences found");
     }
 

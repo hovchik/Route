@@ -84,7 +84,8 @@ What to know before relying on them:
   tools ask before replaying steps that look like buying, sending or deleting, with the same limits as in macros.
 - **Runs are not reset.** What one run saves on the server, in cookies or in storage is there in the next one.
 - **Verdicts are hints.** Break test compares the visible text, requests and errors with a normal run. Numbers in
-  texts are ignored, so a wrong total is not noticed.
+  texts are ignored, so a wrong total is not noticed. Twin run takes a part of an address
+  that is only a number for an id, and ignores which number it is.
 - **Data trail misses** values the site encrypts, compresses or changes, texts longer than a million characters,
   and what service workers, web workers and IndexedDB hold. Not finding a value is no proof that it stays on the site.
 - In a private window, the Lab runs macros in that window, with its sign-ins.
