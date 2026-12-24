@@ -1,0 +1,85 @@
+# Skiff
+
+A small Windows browser in Rust that can record what you do on a website and repeat it on a schedule.
+The window, tabs and toolbar are native Windows controls. Pages run in
+Microsoft Edge WebView2, so they get Chromium's compatibility, sandbox and automatic security updates.
+
+## Build and run
+
+Needs Rust, the Visual Studio C++ tools and the WebView2 Runtime (included with Windows 11).
+
+    cargo test
+    cargo build --release
+    target\release\skiff.exe [--private] [--macros] [address]
+    target\release\skiff.exe --macro <id>     run one macro and close, as the scheduler does
+
+## Behaviour
+
+| Area | What it does |
+|---|---|
+| HTTPS first | `http` pages are retried over `https`. If that fails, you are asked, and nothing is sent over `http` before you accept. Your answer lasts until the window closes. Only this PC's own addresses (`localhost`) are exempt. |
+| Certificates | Invalid certificates are always blocked, with no way to click through. |
+| Permissions | The engine asks. Camera, microphone and location are asked every time and never remembered. |
+| Popups | Blocked unless you clicked something. |
+| Privacy | Strict tracking prevention. Crash dumps stay on this PC. SmartScreen is on, which means the engine checks sites and downloads with Microsoft. |
+| Private window | Uses the engine's InPrivate mode. |
+| Tabs | After 1 minute in the background a tab sleeps. After 30 minutes it is unloaded and reloads when opened. Tabs with audio, a call or a download stay awake. Tabs with typed text are never unloaded. |
+| Search | DuckDuckGo (`SEARCH` in `src/policy.rs`). |
+
+Data is stored in `%LOCALAPPDATA%\Skiff`.
+
+## Macros
+
+Press the record button, use the site as usual, and press it again to stop. Then name the macro, check its steps
+and choose when it runs: only by hand, once, every hour, every day or on chosen days.
+
+- **Scheduled runs** are started by Windows Task Scheduler (folder `Skiff`), also when Skiff is closed, as long as
+  you are signed in to Windows. A run missed while the PC was off starts when it is next possible. The run opens
+  a window behind your other windows.
+- **It stops instead of guessing.** A step runs only on the site it was recorded on, and only if the element still
+  has the same words (and the same row, when several look alike). Otherwise the run stops, and Windows shows a notification with the reason.
+- **Sign-ins are not stored.** Passwords, card details and one-time codes are not recorded. Macros use the sites
+  you are signed in to in Skiff. Detection relies on how the site marks its fields, so check the steps before saving.
+- **Other typed text is stored** as plain text in the macro's file, under your Windows account.
+- **Steps that may buy, send or delete** are marked, and need your confirmation before scheduling. This is a hint
+  based on English words and form types, not a guarantee.
+- **Not possible:** CAPTCHAs, file uploads, content embedded from another page, menus that open on hover only,
+  drag and drop, page pop-up questions, and private windows.
+
+While a tab is recorded or run, links for new tabs open in the same tab, and site permissions are refused in runs.
+
+## Shortcuts
+
+| Keys | Action |
+|---|---|
+| Ctrl+T / Ctrl+W / Ctrl+Shift+T | New tab / close / reopen |
+| Ctrl+Tab, Ctrl+1 to 8, Ctrl+9 | Next tab, go to tab, last tab |
+| Ctrl+L, F6 | Address bar, switch between address bar and page |
+| Ctrl+N / Ctrl+Shift+N | New window / private window |
+| Ctrl+J | Downloads |
+| Ctrl+Shift+Delete | Delete browsing data |
+| Ctrl+Shift+M | Macros |
+| F12, Ctrl+Shift+I | Developer tools |
+| Ctrl+Shift+C / Ctrl+Shift+J | Inspect an element / console |
+| Alt+F | Menu |
+| F11 | Full screen |
+
+Find, print, zoom and reload use the usual Edge shortcuts.
+
+## Design
+
+WebView2 was chosen over Servo (many sites break) and a Chromium fork (security patches would be ours to ship).
+
+- `src/policy.rs`: every browsing decision that can be made without Windows, with tests.
+- `src/macros.rs`: what a macro is and when it runs, with tests.
+- `src/automation.rs`, `src/recorder.js`, `src/replay.js`, `src/page.js`: recording and running.
+- `src/store.rs`: macro files, Task Scheduler and notifications.
+- `src/main.rs`: the window and the engine. `src/panel.rs`: the side panel and new-tab page. `src/ui.rs`: drawing.
+
+Recording and replay use the engine's debugging protocol. The recorder lives in a separate script world of the
+recorded tab, which the page cannot see, and only while recording. Replayed clicks and typing are real input.
+
+`http` is blocked in two places on purpose: cancelling a navigation does not stop its first request from being
+sent, so a request filter stops that as well.
+
+Not included: sync, extensions, password manager, bookmarks, session restore, installer, macOS and Linux.
