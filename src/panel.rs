@@ -2,6 +2,7 @@
 
 use crate::automation::Auto;
 use crate::macros::*;
+use crate::tools::*;
 use crate::ui::LINE;
 use crate::*;
 
@@ -12,6 +13,8 @@ pub enum View {
     /// Recording or running.
     Live,
     Edit,
+    /// The developer tools in tools.rs.
+    Lab,
 }
 
 pub struct Panel {
@@ -63,6 +66,13 @@ pub const HOME_TITLE: usize = 111;
 pub const HOME_TEXT: usize = 112;
 
 pub const WIDTH: i32 = 340;
+/// Code needs longer lines.
+pub const LAB_WIDTH: i32 = 440;
+/// Lists whose rows are drawn here.
+pub const LISTS: [usize; 4] = [LIST, STEPS, HOME, RESULTS];
+/// Text fields inside a frame that the window draws.
+pub const FIELDS: [usize; 5] = [NAME, STEP, VALUE, CSS, JS];
+pub const COMBOS: [usize; 5] = [REPEAT, DATE, CLOCK, TOOL, FROM];
 const REPEATS: [(&str, Option<Repeat>); 5] = [("Only when I run it", None), ("Once", Some(Repeat::Once)), ("Every hour", Some(Repeat::Hourly)),
     ("Every day", Some(Repeat::Daily)), ("On chosen days", Some(Repeat::Weekly))];
 
@@ -86,12 +96,30 @@ impl App {
         ] {
             self.create_child(class, text, id, style)?;
         }
+        let code = WS_TABSTOP.0 | WS_VSCROLL.0 | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
+        for (class, text, id, style) in [
+            (w!("COMBOBOX"), "", TOOL, combo | CBS_DROPDOWNLIST as u32),
+            (label, "Macro", FROM_LABEL, 0), (w!("COMBOBOX"), "", FROM, combo | CBS_DROPDOWNLIST as u32),
+            (label, "Value", VALUE_LABEL, 0), (w!("EDIT"), "", VALUE, edit),
+            (label, "CSS", CSS_LABEL, 0), (w!("EDIT"), "", CSS, code), (label, "JavaScript", JS_LABEL, 0), (w!("EDIT"), "", JS, code),
+            (w!("LISTBOX"), "", RESULTS, list),
+        ] {
+            self.create_child(class, text, id, style)?;
+        }
         for (i, name) in DAYS.iter().enumerate() {
             self.create_child(button, name, DAY + i, day)?;
         }
         for (text, id) in [("Record new macro", PRIMARY), ("Run", RUN), ("Edit", EDIT), ("Delete", DELETE), ("Cancel", CANCEL)] {
             self.create_child(button, text, id, stop)?;
         }
+        for text in TOOLS {
+            self.add_text(TOOL, CB_ADDSTRING, text);
+        }
+        self.send(self.ctl(TOOL), CB_SETCURSEL, 0, 0);
+        for id in [CSS, JS] {
+            self.send(self.ctl(id), EM_SETLIMITTEXT, 1_000_000, 0);
+        }
+        self.send(self.ctl(VALUE), EM_SETLIMITTEXT, 300, 0);
         for (text, _) in REPEATS {
             self.add_text(REPEAT, CB_ADDSTRING, text);
         }
@@ -105,17 +133,17 @@ impl App {
         Ok(())
     }
 
-    fn add_text(&self, id: usize, msg: u32, text: &str) {
+    pub fn add_text(&self, id: usize, msg: u32, text: &str) {
         let text = HSTRING::from(text);
         self.send(self.ctl(id), msg, 0, text.as_ptr() as isize);
     }
 
-    fn selected(&self, id: usize) -> Option<usize> {
+    pub fn selected(&self, id: usize) -> Option<usize> {
         usize::try_from(self.send(self.ctl(id), LB_GETCURSEL, 0, 0)).ok()
     }
 
     /// Fills a list, keeping the selection unless `select` says otherwise.
-    fn fill_list(&self, id: usize, rows: &[String], select: Option<usize>) {
+    pub fn fill_list(&self, id: usize, rows: &[String], select: Option<usize>) {
         let list = self.ctl(id);
         let keep = select.or(self.selected(id));
         self.send(list, WM_SETREDRAW, 0, 0);
@@ -132,6 +160,9 @@ impl App {
 
     pub fn set_view(&'static self, view: View) {
         self.panel.view.set(view);
+        if view != View::Lab {
+            self.unhook();
+        }
         if view == View::List {
             self.panel.draft.take();
         }
@@ -145,6 +176,7 @@ impl App {
             View::Hidden => self.focus_content(),
             View::List => self.focus(if self.panel.macros.borrow().is_empty() { PRIMARY } else { LIST }),
             View::Edit => self.focus(NAME),
+            View::Lab => self.focus(TOOL),
             View::Live => {}
         }
     }
@@ -158,6 +190,7 @@ impl App {
     pub fn toggle_panel(&'static self) {
         match self.panel.view.get() {
             View::Hidden => self.show_panel(View::List),
+            View::Lab if self.playing().is_none() => self.show_panel(View::List),
             View::List => self.show_panel(View::Hidden),
             _ => {}
         }
@@ -170,6 +203,7 @@ impl App {
         self.set_label(ID_REC, if matches!(auto, Some(Auto::Rec(_))) { "Stop recording" } else { "Record a macro" });
         match (self.panel.view.get(), auto) {
             (View::Hidden, _) => {}
+            (View::Lab, _) => self.refresh_lab(),
             (View::List, _) => {
                 *self.panel.macros.borrow_mut() = store::load_all();
                 let rows: Vec<_> = self.panel.macros.borrow().iter().map(|(m, last)| [m.name.clone(), when(m), result(last)].join(". ")).collect();
@@ -342,6 +376,7 @@ impl App {
     pub fn panel_command(&'static self, id: usize) {
         let mac = || self.selected(LIST).and_then(|i| self.panel.macros.borrow().get(i).map(|(m, _)| m.clone()));
         match (id, self.panel.view.get()) {
+            (_, View::Lab) => self.lab_command(id),
             (PRIMARY, View::List) => self.start_recording(),
             (PRIMARY, View::Live) if self.playing().is_some_and(|p| p.person.get().is_some()) => self.go_on_after_person(true),
             (PRIMARY | CANCEL, View::Live) => self.stop_automation(),
@@ -454,6 +489,7 @@ impl App {
                 out.push((STEPS, RECT { left: area.left + px(8), top: y, right: area.right - px(8), bottom: (foot - px(12)).max(y) }));
                 out.extend(foot_row(if person { &[PRIMARY, CANCEL] } else { &[PRIMARY] }, foot));
             }
+            View::Lab => self.lab_layout(area, y, &mut out),
             View::Edit => {
                 row(NAME_LABEL, 18, 2);
                 row(NAME, 30, 10);
@@ -513,7 +549,7 @@ impl App {
     }
 
     pub fn row_height(&self, id: usize) -> i32 {
-        self.px(match id { LIST => 72, STEPS => 44, _ => 40 })
+        self.px(match id { LIST | RESULTS => 72, STEPS => 44, _ => 40 })
     }
 
     pub fn draw_row(&self, item: &DRAWITEMSTRUCT) {
@@ -531,6 +567,13 @@ impl App {
             ui::rounded(item.hDC, &inner, self.px(6), t.hover, outline);
         }
         let warn = |s: &str, bad: bool| (s.to_string(), if bad { t.warn } else { t.dim });
+        if item.CtlID as usize == RESULTS {
+            let Some(row) = self.lab_row(i) else { return };
+            let at = |top: i32, h: i32| RECT { left: r.left + self.px(8), top: r.top + self.px(top), right: r.right - self.px(8), bottom: r.top + self.px(top + h) };
+            ui::label(item.hDC, f.text, &row.text, at(6, 20), t.text, LINE);
+            let note = DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL;
+            return ui::label(item.hDC, f.text, &row.note, at(27, 40), if row.bad { t.warn } else { t.dim }, note);
+        }
         let lines: Vec<(String, COLORREF)> = match item.CtlID as usize {
             LIST => {
                 let macros = self.panel.macros.borrow();

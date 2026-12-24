@@ -1,8 +1,10 @@
 //! Records what the user does in one tab, and plays it back. Both go through the engine's debugging
 //! protocol: recording stays out of the page's sight, and replayed input is real input.
 
-use crate::engine::{self, Chooser, Engine, Event, Place};
+use crate::engine::{self, Chooser, Engine, Event, Place, Want};
+use crate::lab::Fault;
 use crate::macros::*;
+use crate::tools::Trial;
 use crate::*;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -55,6 +57,8 @@ pub struct Play {
     busy: Cell<Instant>,
     /// The person said to go on, so do not ask again in this step.
     told: Cell<bool>,
+    /// Set when a tool of the Lab runs the macro.
+    trial: Option<Trial>,
 }
 
 impl App {
@@ -72,6 +76,7 @@ impl App {
         if self.auto.borrow().is_some() {
             return;
         }
+        self.unhook();
         let Some((tab, (_, web))) = self.active_tab().and_then(|t| t.view().map(|v| (t, v))) else { return };
         let rec = Rc::new(Rec {
             tab: tab.clone(),
@@ -82,13 +87,14 @@ impl App {
         });
         let r = Rc::downgrade(&rec);
         let source = format!("(() => {{ {PAGE_JS}\n{RECORDER_JS} }})()");
-        let opened = Engine::open(&web, Some(source), move |event| if let Some(r) = r.upgrade() {
+        let opened = Engine::open(&web, Want { recorder: Some(source), files: true, ..Default::default() }, move |event| if let Some(r) = r.upgrade() {
             match event {
                 Event::Recorded(step) => self.recorded(&r, &step),
                 Event::Chooser(c) => {
                     r.chooser.replace(Some(c));
                     self.post(MSG_CHOOSER, 0, 0);
                 }
+                Event::Seen(..) => {}
             }
         });
         let Ok(engine) = opened else {
@@ -184,7 +190,7 @@ impl App {
         if self.auto.borrow().is_some() {
             return;
         }
-        if mac.private && !self.private {
+        if mac.private && !self.apart {
             return self.open_window(&["--private", "--run", &mac.id]);
         }
         if self.panel.view.get() == View::Edit {
@@ -192,6 +198,12 @@ impl App {
             return;
         }
         let tab = self.active_tab().filter(|t| self.unattended || t.home.get()).unwrap_or_else(|| self.add_tab(BLANK, true));
+        self.unhook();
+        self.start_play(mac, tab, None);
+        self.show_panel(View::Live);
+    }
+
+    pub fn start_play(&'static self, mac: Macro, tab: Rc<Tab>, trial: Option<Trial>) {
         self.ensure_view(&tab, None);
         tab.automated.set(true);
         *self.auto.borrow_mut() = Some(Auto::Play(Rc::new(Play {
@@ -211,8 +223,8 @@ impl App {
             person: Cell::new(None),
             busy: Cell::new(Instant::now()),
             told: Cell::new(false),
+            trial,
         })));
-        self.show_panel(View::Live);
         unsafe { SetTimer(Some(self.hwnd), TIMER_PLAY, 200, None) };
     }
 
@@ -226,6 +238,12 @@ impl App {
             return self.end_play(&self.start_error.take());
         }
         let now = Instant::now();
+        if let (Some(trial), Some(engine)) = (&play.trial, &*play.engine.borrow()) {
+            // Until the first step, and right after one that opens a page, the page before is still there.
+            let step = play.at.get().checked_sub(1).map(|i| &play.mac.steps[i].action);
+            let leaves = matches!(step, None | Some(Action::Go(_) | Action::Back | Action::Forward | Action::Reload));
+            trial.watch.tick(engine, step.is_some() && !tab.leaving.get() && !(leaves && now < play.since.get()));
+        }
         if now < play.since.get() || now < play.hold.get() {
             return; // the same pause the user made while recording
         }
@@ -236,13 +254,27 @@ impl App {
         };
         let Some(engine) = play.engine.borrow().clone() else {
             let p = Rc::downgrade(&play);
-            let opened = Engine::open(&web, None, move |event| if let (Some(p), Event::Chooser(c)) = (p.upgrade(), event) {
-                p.chooser.replace(Some(c));
+            let want = Want { recorder: None, files: true, watch: play.trial.is_some(), hold: play.trial.as_ref().is_some_and(|t| t.watch.holds()) };
+            let opened = Engine::open(&web, want, move |event| if let Some(p) = p.upgrade() {
+                match event {
+                    Event::Chooser(c) => { p.chooser.replace(Some(c)); }
+                    Event::Seen(session, name, details) => if let (Some(t), Some(engine)) = (&p.trial, &*p.engine.borrow()) {
+                        t.watch.hear(engine, &session, name, &details);
+                    },
+                    Event::Recorded(_) => {}
+                }
             });
             match opened {
                 Ok(engine) => {
                     play.engine.replace(Some(engine.clone()));
-                    engine::spawn(async move { engine.prepare("").await; });
+                    play.asked.set(Some((0, now)));
+                    engine::spawn(async move {
+                        engine.prepare("").await;
+                        if let Some(trial) = &play.trial {
+                            trial.watch.begin();
+                        }
+                        play.asked.set(None);
+                    });
                 }
                 Err(e) => self.end_play(&format!("The page could not be controlled. {}", e.message())),
             }
@@ -263,6 +295,8 @@ impl App {
         let Some(step) = play.mac.steps.get(play.at.get()) else {
             if tab.downloading() {
                 if waited > DOWNLOAD_TIMEOUT { self.end_play("A download took longer than 10 minutes.") }
+            } else if play.trial.as_ref().is_some_and(|t| t.watch.busy(play.since.get())) && waited < Duration::from_secs(10) {
+                // The answers still to come, and what the page then says, belong to the result.
             } else if !loading {
                 self.end_play("");
             } else if waited > STEP_TIMEOUT {
@@ -274,7 +308,7 @@ impl App {
             if since.elapsed() > PERSON_TIMEOUT {
                 return self.end_play("Nobody solved the CAPTCHA within 30 minutes.");
             }
-        } else if waited > STEP_TIMEOUT {
+        } else if waited > if play.trial.is_some() { STEP_TIMEOUT / 2 } else { STEP_TIMEOUT } {
             let why = play.why.borrow().clone();
             let why = if why.is_empty() { "The page did not respond." } else { &why };
             return self.end_play(&format!("Stopped at step {}, \"{}\". {why}", play.at.get() + 1, step.name));
@@ -448,6 +482,11 @@ impl App {
                 for (kind, button) in [("mouseMoved", "none"), ("mousePressed", "left"), ("mouseReleased", "left")] {
                     engine.input("Input.dispatchMouseEvent", json!({ "type": kind, "x": x, "y": y, "button": button, "clickCount": 1 }));
                 }
+                if play.trial.as_ref().is_some_and(|t| t.watch.fault == Fault::Twice(play.at.get())) {
+                    for kind in ["mousePressed", "mouseReleased"] {
+                        engine.input("Input.dispatchMouseEvent", json!({ "type": kind, "x": x, "y": y, "button": "left", "clickCount": 2 }));
+                    }
+                }
                 if matches!(step.action, Action::Check(_)) { play.acted.set(true) } else { self.next_step(play) }
             }
             state => {
@@ -492,6 +531,9 @@ impl App {
             store::remove_notice(self.hwnd);
         }
         let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_PLAY) };
+        if let Some(trial) = &play.trial {
+            return trial.end(error);
+        }
         store::set_last(&play.mac.id, error);
         if self.unattended {
             if error.is_empty() || error == STOPPED {
