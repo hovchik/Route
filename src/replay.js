@@ -50,7 +50,7 @@
 
   if (kind === 'Choose') {
     const o = [...e.options].filter(o => clean(o.text) === value[1]);
-    if (o.length !== 1 || o[0].disabled) return wait('option');
+    if (o.length !== 1 || o[0].matches(':disabled')) return wait('option');
     if (!o[0].selected) { o[0].selected = true; changed() }
     return { s: 'done' };
   }

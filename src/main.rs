@@ -4,11 +4,13 @@ mod ai;
 mod automation;
 mod engine;
 mod lab;
+mod history;
 mod macros;
 mod mcp;
 mod panel;
 mod policy;
 mod store;
+mod suggest;
 mod tools;
 mod ui;
 
@@ -23,6 +25,7 @@ use panel::View;
 use policy::{Command, HttpAction, TabAction};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -116,6 +119,8 @@ struct Tab {
     idle_since: Cell<Instant>,
     /// Tab to go back to when this one closes.
     return_to: Cell<Option<usize>>,
+    /// Address that was noted as visited last.
+    remembered: RefCell<String>,
 }
 
 impl Tab {
@@ -174,6 +179,7 @@ struct App {
     auto: RefCell<Option<Auto>>,
     panel: panel::Panel,
     lab: tools::Lab,
+    suggest: suggest::Suggest,
     ai: ai::Ai,
     env: RefCell<Option<ICoreWebView2Environment>>,
     tabs: RefCell<Vec<Rc<Tab>>>,
@@ -301,6 +307,7 @@ impl App {
                 auto: RefCell::default(),
                 panel: Default::default(),
                 lab: Default::default(),
+                suggest: Default::default(),
                 ai: ai::Ai::new(ai),
                 env: RefCell::default(),
                 tabs: RefCell::default(),
@@ -325,6 +332,7 @@ impl App {
                 app.create_child(button, text, id, stop)?;
             }
             app.create_panel()?;
+            app.create_suggest()?;
             let app: &'static App = Box::leak(Box::new(app));
             app.send(app.address, EM_SETCUEBANNER, 1, w!("Search or enter address").as_ptr() as isize);
             app.send(app.address, EM_SETLIMITTEXT, 0, 0);
@@ -559,6 +567,10 @@ impl App {
             on!(web, add_DocumentTitleChanged, DocumentTitleChangedEventHandler, |t| {
                 if let Some((_, w)) = t.view() {
                     *t.title.borrow_mut() = text(|p| w.DocumentTitle(p)).chars().take(200).collect();
+                    // Many sites change page without loading one. The new title shows it.
+                    if !t.loading.get() && !t.failed.get() {
+                        self.remember(&t);
+                    }
                     self.refresh(&t);
                 }
             });
@@ -710,6 +722,9 @@ impl App {
                 tab.leaving.set(false);
                 self.lab_page_ready(tab);
             }
+            if navigation == tab.navigation.get() && flag(|p| args.IsSuccess(p)) && http < 400 {
+                self.remember(tab);
+            }
             if flag(|p| args.IsSuccess(p)) || http != 0 {
                 tab.tried.borrow_mut().clear();
             } else if status != COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED && !tab.became_download.get() {
@@ -796,6 +811,7 @@ impl App {
             downloads: RefCell::default(),
             idle_since: Cell::new(Instant::now()),
             return_to: Cell::new(Some(self.active.get())),
+            remembered: RefCell::default(),
         });
         self.tabs.borrow_mut().push(tab.clone());
         let item = TCITEMW { mask: TCIF_TEXT, pszText: PWSTR(w!("New tab").as_ptr() as _), ..Default::default() };
@@ -834,6 +850,7 @@ impl App {
             }
         }
         self.send(self.address, EM_SETMODIFY, 0, 0);
+        self.hide_suggest();
         if tab.home.get() {
             self.refresh_home();
         }
@@ -1003,6 +1020,7 @@ impl App {
         let url = policy::resolve_input(&self.label_of(ID_ADDRESS));
         if let (Some(url), Some(tab)) = (url, self.active_tab()) {
             self.send(self.address, EM_SETMODIFY, 0, 0);
+            self.hide_suggest();
             self.navigate(&tab, &url);
             self.record_command(&tab, Action::Go(url));
             self.focus_page();
@@ -1078,7 +1096,11 @@ impl App {
         let failed = |e: Error| { self.ask(&format!("Browsing data was not deleted.\n\n{e}"), MB_OK | MB_ICONERROR); };
         let done = ClearBrowsingDataCompletedHandler::create(Box::new(move |result| {
             match result {
-                Ok(()) => { self.ask("Browsing data was deleted.", MB_OK | MB_ICONINFORMATION); }
+                // A private or AI window deletes only its own data.
+                Ok(()) => match if self.private || self.ai.on { Ok(()) } else { self.forget_all() } {
+                    Ok(()) => { self.ask("Browsing data was deleted.", MB_OK | MB_ICONINFORMATION); }
+                    Err(e) => { self.ask(&format!("The visited pages were not deleted.\n\n{e}"), MB_OK | MB_ICONERROR); }
+                },
                 Err(e) => failed(e),
             }
             Ok(())
@@ -1354,6 +1376,9 @@ impl App {
 
     /// Shortcuts and tab clicks that the standard controls do not handle.
     fn pre_translate(&'static self, msg: &MSG) -> bool {
+        if self.suggest_input(msg) {
+            return true;
+        }
         match msg.message {
             // These fields would keep Tab for themselves, and take Escape for closing the window.
             WM_KEYDOWN if [tools::CSS, tools::JS].map(|id| self.ctl(id)).contains(&msg.hwnd)
@@ -1637,12 +1662,14 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     let page = || app.active_tab().and_then(|t| t.view().map(|v| (t, v.0)));
     match msg {
         WM_SIZE => {
+            app.hide_suggest();
             if let Some((t, c)) = page() {
                 let _ = unsafe { c.SetIsVisible(w.0 as u32 != SIZE_MINIMIZED && !t.home.get()) };
             }
             app.layout();
         }
         WM_MOVE => {
+            app.hide_suggest();
             if let Some((_, c)) = page() {
                 let _ = unsafe { c.NotifyParentWindowPositionChanged() };
             }
@@ -1745,6 +1772,10 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_DRAWITEM => {
             let item = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
+            if app.is_suggest(item.hwndItem) {
+                app.draw_suggest(item);
+                return LRESULT(1);
+            }
             match item.CtlID as usize {
                 ID_SECURE => app.draw_secure(item),
                 id if panel::LISTS.contains(&id) => app.draw_row(item),
@@ -1789,8 +1820,12 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 if w.0 & 0xFFFF == ID_ADDRESS && code == EN_SETFOCUS {
                     app.address_focused.set(true);
                 }
+                if id == ID_ADDRESS && code == EN_KILLFOCUS {
+                    app.hide_suggest();
+                }
                 let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
             }
+            (ID_ADDRESS, EN_CHANGE) => app.address_changed(),
             (panel::STEP, EN_CHANGE) => app.step_renamed(),
             (panel::STEPS, LBN_SELCHANGE) => app.step_selected(),
             (panel::LIST, LBN_DBLCLK) => app.panel_command(panel::EDIT),
