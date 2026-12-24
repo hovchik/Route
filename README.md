@@ -34,6 +34,7 @@ The files are not signed, so Windows may warn before running them.
 | Privacy | Strict tracking prevention. Crash dumps stay on this PC. SmartScreen is on, which means the engine checks sites and downloads with Microsoft. |
 | Private window | Uses the engine's InPrivate mode. |
 | Tabs | After 1 minute in the background a tab sleeps. After 30 minutes it is unloaded and reloads when opened. Tabs with audio, a call or a download stay awake. Tabs with typed text are never unloaded. |
+| Address bar | Remembers the pages you visit and suggests them while you type, by words of the address or the title. Down and Up choose, Enter opens. Kept only on this PC, at most 5,000 pages. Not remembered: private windows, windows of AI apps, macro runs, pages that failed, and addresses that seem to hold a password or code. "Delete browsing data" removes them all. |
 | Search | DuckDuckGo (`SEARCH` in `src/policy.rs`). |
 
 Data is stored in `%LOCALAPPDATA%\Skiff`.
@@ -140,6 +141,7 @@ Find, print, zoom and reload use the usual Edge shortcuts.
 WebView2 was chosen over Servo (many sites break) and a Chromium fork (security patches would be ours to ship).
 
 - `src/policy.rs`: every browsing decision that can be made without Windows, with tests.
+- `src/history.rs`: visited pages and which ones are suggested, with tests. `src/suggest.rs`: the list under the address bar.
 - `src/macros.rs`: what a macro is and when it runs, with tests.
 - `src/engine.rs`: talks to the page and the pages embedded in it.
 - `src/automation.rs`, `src/recorder.js`, `src/replay.js`, `src/page.js`: recording and running.
@@ -157,4 +159,4 @@ sent, so a request filter stops that as well.
 Not included: sync, extensions, password manager, bookmarks and session restore.
 
 Only Windows is supported. The window, the scheduler and the engine (WebView2) exist only there, so macOS and Linux
-would need their own versions of everything except `src/policy.rs`, `src/macros.rs`, `src/lab.rs` and `src/mcp.rs`.
+would need their own versions of everything except `src/policy.rs`, `src/history.rs`, `src/macros.rs`, `src/lab.rs` and `src/mcp.rs`.

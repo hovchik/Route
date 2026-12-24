@@ -81,8 +81,9 @@
   }
   if (what === 'choose' || what === 'chosen') {
     if (e.localName !== 'select') return { error: 'menu' };
+    if (secret(e)) return { error: 'secret' };
     const o = [...e.options].filter(o => clean(o.text, 200) === clean(value, 200));
-    if (o.length !== 1 || o[0].disabled) return { error: 'option' };
+    if (o.length !== 1 || o[0].matches(':disabled')) return { error: 'option' };
     if (what === 'choose') return { name, risky: RISKY.test(o[0].text) };
     o[0].selected = true;
     for (const n of ['input', 'change']) e.dispatchEvent(new Event(n, { bubbles: true }));
