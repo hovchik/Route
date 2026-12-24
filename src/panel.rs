@@ -174,7 +174,7 @@ impl App {
                 *self.panel.macros.borrow_mut() = store::load_all();
                 let rows: Vec<_> = self.panel.macros.borrow().iter().map(|(m, last)| [m.name.clone(), when(m), result(last)].join(". ")).collect();
                 self.set_label(TITLE, "Macros");
-                self.set_label(STATUS, if self.private { "Macros are not available in private windows." }
+                self.set_label(STATUS, if self.private { "Macros recorded here are saved on this PC, but always run in a private window." }
                     else if rows.is_empty() { "A macro repeats what you do on a website. Record one, then run it yourself or on a schedule." }
                     else { "" });
                 self.set_label(PRIMARY, "Record new macro");
@@ -182,7 +182,6 @@ impl App {
                 for id in [RUN, EDIT, DELETE] {
                     let _ = unsafe { EnableWindow(self.ctl(id), !rows.is_empty()) };
                 }
-                let _ = unsafe { EnableWindow(self.ctl(PRIMARY), !self.private) };
             }
             (View::Live, Some(Auto::Rec(rec))) => {
                 self.set_label(TITLE, "Recording");
@@ -193,8 +192,10 @@ impl App {
             }
             (View::Live, Some(Auto::Play(play))) => {
                 self.set_label(TITLE, &format!("Running {}", play.mac.name));
-                self.set_label(STATUS, "");
-                self.set_label(PRIMARY, "Stop");
+                let person = play.person.get().is_some();
+                self.set_label(STATUS, if person { "Solve the CAPTCHA in the page. The macro then goes on by itself. If it does not, press Continue." } else { "" });
+                self.set_label(PRIMARY, if person { "Continue" } else { "Stop" });
+                self.set_label(CANCEL, "Stop");
                 self.fill_list(STEPS, &step_rows(&play.mac.steps), Some(play.at.get()));
             }
             _ => {}
@@ -208,6 +209,7 @@ impl App {
         self.panel.filling.set(true);
         self.set_label(TITLE, if new { "Save macro" } else { "Edit macro" });
         self.set_label(PRIMARY, "Save");
+        self.set_label(CANCEL, "Cancel");
         self.set_label(NAME, &mac.name);
         let first_bad = mac.steps.iter().position(Step::unsupported).unwrap_or(0);
         self.fill_list(STEPS, &step_rows(&mac.steps), Some(first_bad));
@@ -296,7 +298,7 @@ impl App {
         if let Some(i) = mac.steps.iter().position(Step::unsupported) {
             self.send(self.ctl(STEPS), LB_SETCURSEL, i, 0);
             self.step_selected();
-            return stop("Macros cannot enter passwords, card details or codes, choose files, or use embedded content. \
+            return stop("Macros cannot enter passwords, card details or codes, or repeat some other things. \
                 Remove the steps marked \"Cannot be replayed\".\n\nIf the site needs a sign-in, stay signed in to it in Skiff.", STEPS);
         }
         mac.schedule = match self.repeat() {
@@ -341,7 +343,8 @@ impl App {
         let mac = || self.selected(LIST).and_then(|i| self.panel.macros.borrow().get(i).map(|(m, _)| m.clone()));
         match (id, self.panel.view.get()) {
             (PRIMARY, View::List) => self.start_recording(),
-            (PRIMARY, View::Live) => self.stop_automation(),
+            (PRIMARY, View::Live) if self.playing().is_some_and(|p| p.person.get().is_some()) => self.go_on_after_person(true),
+            (PRIMARY | CANCEL, View::Live) => self.stop_automation(),
             (PRIMARY, View::Edit) => self.save_macro(),
             (CLOSE, View::List) => self.show_panel(View::Hidden),
             (CANCEL, _) => if self.may_discard() { self.show_panel(View::List) },
@@ -370,9 +373,7 @@ impl App {
         let rows = {
             let mut home = self.panel.home.borrow_mut();
             home.clear();
-            if !self.private {
-                home.extend(store::load_all().into_iter().take(6).map(|(m, _)| Home::Run(m)));
-            }
+            home.extend(store::load_all().into_iter().take(6).map(|(m, _)| Home::Run(m)));
             home.extend(self.closed_urls.borrow().iter().rev().take(6).map(|u| Home::Reopen(u.clone())));
             home.iter().map(|h| match h {
                 Home::Run(m) => format!("Run {}", m.name),
@@ -446,11 +447,12 @@ impl App {
                 }
             }
             View::Live => {
-                if self.recording().is_some() {
-                    row(STATUS, 40, 4);
+                let person = self.playing().is_some_and(|p| p.person.get().is_some());
+                if person || self.recording().is_some() {
+                    row(STATUS, if person { 60 } else { 40 }, 4);
                 }
                 out.push((STEPS, RECT { left: area.left + px(8), top: y, right: area.right - px(8), bottom: (foot - px(12)).max(y) }));
-                out.extend(foot_row(&[PRIMARY], foot));
+                out.extend(foot_row(if person { &[PRIMARY, CANCEL] } else { &[PRIMARY] }, foot));
             }
             View::Edit => {
                 row(NAME_LABEL, 18, 2);
@@ -573,7 +575,8 @@ impl App {
 }
 
 fn when(m: &Macro) -> String {
-    m.schedule.as_ref().map_or("Not scheduled".into(), Schedule::describe)
+    let when = m.schedule.as_ref().map_or("Not scheduled".into(), Schedule::describe);
+    if m.private { format!("Private. {when}") } else { when }
 }
 
 fn result(last: &Option<LastRun>) -> String {

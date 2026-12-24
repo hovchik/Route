@@ -13,6 +13,14 @@ Needs Rust, the Visual Studio C++ tools and the WebView2 Runtime (included with 
     target\release\skiff.exe [--private] [--macros] [address]
     target\release\skiff.exe --macro <id>     run one macro and close, as the scheduler does
 
+The setup program is made with [Inno Setup 6](https://jrsoftware.org/isinfo.php), after the release build:
+
+    & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer\skiff.iss
+
+It writes `dist\skiff-setup-<version>.exe`, which installs Skiff for the current user, without administrator
+rights. Uninstalling removes the schedules of that copy, and asks before it deletes macros and browsing data.
+The files are not signed, so Windows may warn before running them.
+
 ## Behaviour
 
 | Area | What it does |
@@ -43,8 +51,14 @@ and choose when it runs: only by hand, once, every hour, every day or on chosen 
 - **Other typed text is stored** as plain text in the macro's file, under your Windows account.
 - **Steps that may buy, send or delete** are marked, and need your confirmation before scheduling. This is a hint
   based on English words and form types, not a guarantee.
-- **Not possible:** CAPTCHAs, file uploads, content embedded from another page, menus that open on hover only,
-  drag and drop, page pop-up questions, and private windows.
+- **CAPTCHAs need you.** Skiff does not solve them. The run pauses, Windows shows a notification, and the run goes on
+  when you have solved it. After 30 minutes without you it stops.
+- **File uploads** use the same file from the same place each time. While recording, Skiff shows its own file dialog.
+- **Embedded pages** work, and are checked like the page itself, including which sites they are embedded in.
+- **Menus that open under the mouse** are opened again by moving the mouse where it was.
+- **Private windows** can record and run macros. The macro itself is saved on this PC. One recorded in a private window
+  always runs in one.
+- **Not possible:** drag and drop, choosing folders, page pop-up questions and sandboxed embedded pages.
 
 While a tab is recorded or run, links for new tabs open in the same tab, and site permissions are refused in runs.
 
@@ -72,14 +86,18 @@ WebView2 was chosen over Servo (many sites break) and a Chromium fork (security 
 
 - `src/policy.rs`: every browsing decision that can be made without Windows, with tests.
 - `src/macros.rs`: what a macro is and when it runs, with tests.
+- `src/engine.rs`: talks to the page and the pages embedded in it.
 - `src/automation.rs`, `src/recorder.js`, `src/replay.js`, `src/page.js`: recording and running.
 - `src/store.rs`: macro files, Task Scheduler and notifications.
 - `src/main.rs`: the window and the engine. `src/panel.rs`: the side panel and new-tab page. `src/ui.rs`: drawing.
 
 Recording and replay use the engine's debugging protocol. The recorder lives in a separate script world of the
-recorded tab, which the page cannot see, and only while recording. Replayed clicks and typing are real input.
+recorded tab, which its pages cannot see, and only while recording. Replayed clicks and typing are real input.
 
 `http` is blocked in two places on purpose: cancelling a navigation does not stop its first request from being
 sent, so a request filter stops that as well.
 
-Not included: sync, extensions, password manager, bookmarks, session restore, installer, macOS and Linux.
+Not included: sync, extensions, password manager, bookmarks and session restore.
+
+Only Windows is supported. The window, the scheduler and the engine (WebView2) exist only there, so macOS and Linux
+would need their own versions of everything except `src/policy.rs` and `src/macros.rs`.
