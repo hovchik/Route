@@ -7,9 +7,6 @@
     return;
   }
   const embedded = window !== top;
-  const SECRET = /pass(?!enger|port|ive|age)|pwd|otp(?![a-z])|one.?time|pin(?![a-z])|pin.?code|cvv|cvc|csc|card.?(num|no)|(security|verification|auth\w*|sms|login).?code|\bcc-|2fa|mfa/i;
-  // A hint for the review, not a guarantee.
-  const RISKY = /\b(buy|pay|order|purchase|checkout|check out|send|submit|post|publish|share|delete|remove|erase|transfer|confirm|cancel|unsubscribe|approve|sign)\b/i;
   const sent = new WeakMap(), start = new WeakMap(), secrets = new WeakSet(), watched = new WeakSet();
 
   const path = e => {
@@ -61,11 +58,10 @@
       hover: e && (action === 'Click' || action.Check !== undefined) ? wayTo(e) : [] }));
   };
   const unsupported = why => send({ Unsupported: why });
-  const submits = e => e.form?.method === 'post' && e.matches('button:not([type=button],[type=reset]),input[type=submit],input[type=image]');
   /** Once a password field, always one: "show password" turns it into a text field. */
   const secret = e => {
     if (e.type === 'password') secrets.add(e);
-    return secrets.has(e) || SECRET.test([e.autocomplete, e.name, e.id, e.getAttribute('placeholder'), nameOf(e)].join(' '));
+    return secrets.has(e) || looksSecret(e);
   };
   const markPasswords = () => document.querySelectorAll('input[type=password]').forEach(e => secrets.add(e));
 
@@ -125,7 +121,7 @@
     } else if (e === ofLabel) return;
     if (e.matches('select,option,input[type=checkbox],input[type=radio]')) return;
     if (isField(e) && secret(e)) return;
-    send('Click', e, !isField(e) && (RISKY.test(nameOf(e)) || !!submits(e)));
+    send('Click', e, looksRisky(e));
   });
   /** A text box in which Enter was pressed, until it is known whether that sent the text. */
   let pending = null;

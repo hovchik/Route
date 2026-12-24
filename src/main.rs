@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod ai;
 mod automation;
 mod engine;
 mod lab;
 mod macros;
+mod mcp;
 mod panel;
 mod policy;
 mod store;
@@ -44,6 +46,7 @@ const MSG_NOTICE: u32 = WM_APP + 5;
 const MSG_HOME: u32 = WM_APP + 6;
 const MSG_CHOOSER: u32 = WM_APP + 7;
 const MSG_NO_RECORDING: u32 = WM_APP + 8;
+const MSG_AI: u32 = WM_APP + 9;
 
 // Notification results, WM_USER + 4 and + 5.
 const NIN_BALLOONTIMEOUT: u32 = 0x404;
@@ -56,6 +59,7 @@ const TIMER_THEME: usize = 4;
 const TIMER_CSS: usize = 5;
 const TIMER_JS: usize = 6;
 const TIMER_TRAIL: usize = 7;
+const TIMER_AI: usize = 8;
 
 /// Result of a run the user stopped.
 const STOPPED: &str = "Stopped by you.";
@@ -170,6 +174,7 @@ struct App {
     auto: RefCell<Option<Auto>>,
     panel: panel::Panel,
     lab: tools::Lab,
+    ai: ai::Ai,
     env: RefCell<Option<ICoreWebView2Environment>>,
     tabs: RefCell<Vec<Rc<Tab>>>,
     active: Cell<usize>,
@@ -198,12 +203,13 @@ fn text(f: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
 }
 
 fn main() -> Result<()> {
-    let (mut private, mut show_macros, mut quiet, mut run, mut url) = (false, false, false, None, None);
+    let (mut private, mut show_macros, mut mcp, mut quiet, mut run, mut url) = (false, false, false, false, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--private" => private = true,
             "--macros" => show_macros = true,
+            "--mcp" => mcp = true,
             "--macro" | "--run" => (quiet, run) = (arg == "--macro", Some(args.next().unwrap_or_default())),
             _ => url = policy::resolve_input(&arg),
         }
@@ -214,13 +220,17 @@ fn main() -> Result<()> {
     };
     let code = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let app = App::create(private, run.as_ref().is_some_and(|m| m.private), quiet)?;
-        app.start_engine();
-        app.new_tab(url.as_deref().unwrap_or(BLANK), true);
+        let app = App::create(private, run.as_ref().is_some_and(|m| m.private), quiet, mcp)?;
+        if !mcp {
+            app.start_engine();
+            app.new_tab(url.as_deref().unwrap_or(BLANK), true);
+        }
         if let Some(mac) = run {
             app.play(mac);
         }
-        if quiet {
+        if mcp {
+            app.ai_listen();
+        } else if quiet {
             // Behind the other windows, so it does not get in the way.
             let _ = SetWindowPos(app.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else {
@@ -249,7 +259,7 @@ fn main() -> Result<()> {
 }
 
 impl App {
-    unsafe fn create(private: bool, apart: bool, unattended: bool) -> Result<&'static App> {
+    unsafe fn create(private: bool, apart: bool, unattended: bool, ai: bool) -> Result<&'static App> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
@@ -291,6 +301,7 @@ impl App {
                 auto: RefCell::default(),
                 panel: Default::default(),
                 lab: Default::default(),
+                ai: ai::Ai::new(ai),
                 env: RefCell::default(),
                 tabs: RefCell::default(),
                 active: Cell::new(0),
@@ -436,6 +447,9 @@ impl App {
             if self.apart {
                 options.SetProfileName(w!("Macro"))?;
             }
+            if self.ai.on {
+                options.SetProfileName(w!("AI"))?;
+            }
             env.CreateCoreWebView2ControllerWithOptions(self.hwnd, &options, &done)
         };
         if let Err(e) = start() {
@@ -573,7 +587,7 @@ impl App {
                 // The engine asks the user. These are never remembered, so every use asks again.
                 let mut kind = COREWEBVIEW2_PERMISSION_KIND::default();
                 args.PermissionKind(&mut kind)?;
-                if self.playing().is_some_and(|p| p.tab.id == t.id) {
+                if self.playing().is_some_and(|p| p.tab.id == t.id) || (self.ai.on && t.automated.get()) {
                     return args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY);
                 }
                 let media = kind == COREWEBVIEW2_PERMISSION_KIND_CAMERA || kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE;
@@ -586,7 +600,8 @@ impl App {
                 Ok(())
             });
             on!(web, add_ContainsFullScreenElementChanged, ContainsFullScreenElementChangedEventHandler, |t| {
-                if let Some((_, w)) = t.view().filter(|_| self.active.get() == t.id) {
+                // The person must always see the panel of an AI app.
+                if let Some((_, w)) = t.view().filter(|_| self.active.get() == t.id && !(self.ai.on && t.automated.get())) {
                     self.set_fullscreen(flag(|p| w.ContainsFullScreenElement(p)));
                 }
             });
@@ -605,6 +620,12 @@ impl App {
                 Ok(())
             });
             on!(web.cast::<ICoreWebView2_4>()?, add_DownloadStarting, DownloadStartingEventHandler, |t, args| {
+                if self.ai.on && t.automated.get() {
+                    self.ai_note("The page offered a file. Only the person can download files, after pressing Pause in the Skiff window.");
+                    (t.loading.set(false), t.leaving.set(false));
+                    t.became_download.set(true);
+                    return args.SetCancel(true);
+                }
                 t.downloads.borrow_mut().push(args.DownloadOperation()?);
                 t.became_download.set(true);
                 t.loading.set(false);
@@ -726,6 +747,7 @@ impl App {
 
     fn browser_died(&'static self) {
         self.unhook();
+        self.ai_let_go();
         self.end_play(DIED);
         if self.recording().is_some() {
             self.stop_recording();
@@ -870,6 +892,9 @@ impl App {
         }
         tab.closed.set(true);
         self.lab_tab_closed(id);
+        if self.ai.on && tab.automated.get() {
+            self.ai_let_go();
+        }
         if self.recording().is_some_and(|r| r.tab.id == id) {
             self.end_recording();
             self.show_panel(View::List);
@@ -951,6 +976,11 @@ impl App {
         match tab.view() {
             Some((_, web)) => {
                 if unsafe { web.Navigate(&HSTRING::from(url)) }.is_err() {
+                    tab.loading.set(false);
+                    tab.failed.set(true);
+                    if self.ai.on && tab.automated.get() {
+                        return; // the AI app is told
+                    }
                     self.ask("That address is not valid.", MB_OK | MB_ICONWARNING);
                 }
             }
@@ -1033,6 +1063,7 @@ impl App {
                 Command::Inspect => self.engine_key(0x43),
                 Command::Console => self.engine_key(0x4A),
                 Command::Lab => self.toggle_lab(),
+                Command::ConnectAi => self.connect_ai(),
             }
         }
     }
@@ -1058,8 +1089,21 @@ impl App {
         }
     }
 
+    fn connect_ai(&self) {
+        let exe = std::env::current_exe().unwrap_or_default();
+        let exe = exe.display();
+        self.ask(&format!("Claude, Codex and other apps that support MCP can use a Skiff window of their own. You can watch it, pause it and \
+            take over. It does not have the sign-ins of this window.\n\nRun one of these once in a terminal. Ctrl+C copies this text.\n\n\
+            Claude Code:\nclaude mcp add --scope user skiff -- \"{exe}\" --mcp\n\n\
+            Codex:\ncodex mcp add skiff -- \"{exe}\" --mcp"), MB_OK);
+    }
+
     fn open_window(&self, args: &[&str]) {
-        let opened = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn());
+        let opened = std::env::current_exe().and_then(|exe| {
+            // An AI app would otherwise wait for the new window, which would hold on to its connection.
+            let none = std::process::Stdio::null;
+            std::process::Command::new(exe).args(args).stdin(none()).stdout(none()).stderr(none()).spawn()
+        });
         if let Err(e) = opened {
             self.ask(&format!("Could not open a new window.\n\n{e}"), MB_OK | MB_ICONERROR);
         }
@@ -1082,8 +1126,13 @@ impl App {
         unsafe { MessageBoxW(Some(self.hwnd), &HSTRING::from(question), &HSTRING::from(NAME), style) }
     }
 
+    /// An AI app works here while the person uses another window, which must keep the keyboard.
+    fn behind_for_ai(&self) -> bool {
+        self.ai.on && unsafe { GetForegroundWindow() } != self.hwnd
+    }
+
     fn focus_address(&self) {
-        if self.unattended {
+        if self.unattended || self.behind_for_ai() {
             return;
         }
         self.address_focused.set(true);
@@ -1092,7 +1141,7 @@ impl App {
     }
 
     fn focus_page(&self) {
-        if self.unattended {
+        if self.unattended || self.behind_for_ai() {
             return;
         }
         self.address_focused.set(false);
@@ -1265,7 +1314,7 @@ impl App {
         RECT { left: self.px(8 + 38 * 3 + 6), top: self.px(46), right: area.right - self.px(8 + 38 * 3 + 6), bottom: self.px(46 + 32) }
     }
 
-    fn set_fullscreen(&self, on: bool) {
+    pub fn set_fullscreen(&self, on: bool) {
         if on == self.fullscreen.get().is_some() {
             return;
         }
@@ -1490,7 +1539,8 @@ impl App {
             Some(("Downloads\tCtrl+J", Downloads, true)), Some(("Delete browsing data…\tCtrl+Shift+Del", ClearData, true)),
             Some(("Full screen\tF11", Fullscreen, true)), None,
             Some(("Developer tools\tF12", DevTools, page)), Some(("Inspect an element\tCtrl+Shift+C", Inspect, page)),
-            Some(("Console\tCtrl+Shift+J", Console, page)), Some(("Lab\tCtrl+Shift+L", Lab, true)),
+            Some(("Console\tCtrl+Shift+J", Console, page)), Some(("Lab\tCtrl+Shift+L", Lab, true)), None,
+            Some(("Connect an AI app…", ConnectAi, true)),
         ];
         let chosen = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -1686,7 +1736,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let t = app.theme.get();
             let (dc, id) = (HDC(w.0 as _), unsafe { GetDlgCtrlID(HWND(l.0 as _)) } as usize);
             let field = msg == WM_CTLCOLOREDIT || (msg == WM_CTLCOLORLISTBOX && !panel::LISTS.contains(&id));
-            let quiet = msg == WM_CTLCOLORSTATIC && id != panel::TITLE && id != panel::HOME_TITLE;
+            let quiet = msg == WM_CTLCOLORSTATIC && id != panel::TITLE && id != panel::HOME_TITLE && !(id == panel::STATUS && app.ai.asking());
             unsafe {
                 SetTextColor(dc, if quiet { t.dim } else { t.text });
                 SetBkColor(dc, if field { t.field } else { t.bar });
@@ -1763,6 +1813,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             TIMER_CSS => app.run_code(false),
             TIMER_JS => app.run_code(true),
             TIMER_TRAIL => app.trail_tick(),
+            TIMER_AI => app.ai_tick(),
             TIMER_THEME => {
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_THEME) };
                 app.apply_theme();
@@ -1774,6 +1825,10 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         MSG_CLOSE_TAB => if l.0 != 2 || app.tabs.borrow().len() > 1 || app.may_discard() { app.close_now(w.0) },
         MSG_HOME => app.open_home_row(),
         MSG_CHOOSER => app.choose_files(),
+        MSG_AI => app.ai_lines(),
+        MSG_NOTICE if app.ai.on => if l.0 as u32 == NIN_BALLOONUSERCLICK {
+            let _ = unsafe { SetForegroundWindow(hwnd) };
+        },
         MSG_NO_RECORDING => {
             app.show_panel(View::List);
             app.ask("Recording could not start in this tab.", MB_OK | MB_ICONERROR);

@@ -245,6 +245,9 @@ impl Engine {
 
     /// Like `call`, for when the answer does not matter.
     pub fn tell(&self, session: &str, method: &str, params: Value) {
+        if self.closed.get() {
+            return;
+        }
         let _ = start_call(&self.web, session, method, params, |_| {});
     }
 

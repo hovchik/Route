@@ -1,7 +1,7 @@
 # Skiff
 
 A small Windows browser in Rust that can record what you do on a website and repeat it on a schedule, with
-developer tools that build on those recordings.
+developer tools that build on those recordings. AI apps such as Claude and Codex can use it while you watch.
 The window, tabs and toolbar are native Windows controls. Pages run in
 Microsoft Edge WebView2, so they get Chromium's compatibility, sandbox and automatic security updates.
 
@@ -12,6 +12,7 @@ Needs Rust, the Visual Studio C++ tools and the WebView2 Runtime (included with 
     cargo test
     cargo build --release
     target\release\skiff.exe [--private] [--macros] [address]
+    target\release\skiff.exe --mcp            for AI apps, see below
     target\release\skiff.exe --macro <id>     run one macro and close, as the scheduler does
 
 The setup program is made with [Inno Setup 6](https://jrsoftware.org/isinfo.php), after the release build:
@@ -62,6 +63,30 @@ and choose when it runs: only by hand, once, every hour, every day or on chosen 
 - **Not possible:** drag and drop, choosing folders, page pop-up questions and sandboxed embedded pages.
 
 While a tab is recorded or run, links for new tabs open in the same tab, and site permissions are refused in runs.
+
+## AI apps
+
+Claude, Codex and other apps that support [MCP](https://modelcontextprotocol.io) can use a Skiff window. They run under
+the account you are signed in to there, so Skiff needs no key. Connect one by running its line once in a terminal. The
+menu entry "Connect an AI app" shows them with the right path:
+
+    claude mcp add --scope user skiff -- "C:\path\to\skiff.exe" --mcp
+    codex mcp add skiff -- "C:\path\to\skiff.exe" --mcp
+
+Then ask the app to do something in Skiff. It can open pages, read them, click, type, choose, take pictures and list errors
+of the page. A window opens at its first action, and the panel beside the page lists everything it does.
+
+- **You stay in charge.** Pause stops the app and gives you the page. Continue lets it go on. Closing the window ends the connection.
+- **It asks first** before clicks and forms that look like buying, sending or deleting. This is a hint based on English
+  words and form types, not a guarantee. "Always allow on this site" lasts until the window closes.
+- **Only you** can fill in passwords, card details and codes, solve CAPTCHAs, choose files, download, and answer Yes to
+  questions of a page. Press Pause to do so.
+- **Its own sign-ins.** The window does not share cookies and sign-ins with your other windows. What you sign in to there
+  stays signed in for all AI apps you connect.
+- **No open door.** Skiff talks only to the app that started it and opens no port.
+- **What the app reads leaves this PC.** The text and pictures of the pages go to the company behind the app.
+- **Pages can try to mislead an AI** with text written for it. Skiff marks page text as content, but cannot prevent this.
+  Do not sign in there to accounts you would not let the app use.
 
 ## Lab
 
@@ -119,6 +144,7 @@ WebView2 was chosen over Servo (many sites break) and a Chromium fork (security 
 - `src/engine.rs`: talks to the page and the pages embedded in it.
 - `src/automation.rs`, `src/recorder.js`, `src/replay.js`, `src/page.js`: recording and running.
 - `src/tools.rs`: the Lab. `src/lab.rs`: what its results mean, with tests.
+- `src/ai.rs`, `src/ai.js`: what AI apps can do. `src/mcp.rs`: the protocol they speak, with tests.
 - `src/store.rs`: macro files, Task Scheduler and notifications.
 - `src/main.rs`: the window and the engine. `src/panel.rs`: the side panel and new-tab page. `src/ui.rs`: drawing.
 
@@ -131,4 +157,4 @@ sent, so a request filter stops that as well.
 Not included: sync, extensions, password manager, bookmarks and session restore.
 
 Only Windows is supported. The window, the scheduler and the engine (WebView2) exist only there, so macOS and Linux
-would need their own versions of everything except `src/policy.rs`, `src/macros.rs` and `src/lab.rs`.
+would need their own versions of everything except `src/policy.rs`, `src/macros.rs`, `src/lab.rs` and `src/mcp.rs`.

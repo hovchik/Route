@@ -9,7 +9,7 @@ use crate::*;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-const PAGE_JS: &str = include_str!("page.js");
+pub const PAGE_JS: &str = include_str!("page.js");
 const RECORDER_JS: &str = include_str!("recorder.js");
 const REPLAY_JS: &str = include_str!("replay.js");
 
@@ -73,6 +73,10 @@ impl App {
     // ---- record ----
 
     pub fn start_recording(&'static self) {
+        if self.ai.on {
+            self.ask("Macros and the Lab are not available in the window of an AI app.", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
         if self.auto.borrow().is_some() {
             return;
         }
@@ -187,6 +191,10 @@ impl App {
     // ---- play ----
 
     pub fn play(&'static self, mac: Macro) {
+        if self.ai.on {
+            self.ask("Macros and the Lab are not available in the window of an AI app.", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
         if self.auto.borrow().is_some() {
             return;
         }
@@ -595,7 +603,7 @@ async fn look(engine: &Engine, places: &[Place], step: &Step, code: &str) -> Val
 }
 
 /// State of the CAPTCHAs in these pages: "open", "solved" or "". None if the first one did not say.
-async fn captcha(engine: &Engine, places: &[Place]) -> Option<&'static str> {
+pub async fn captcha(engine: &Engine, places: &[Place]) -> Option<&'static str> {
     let code = format!("(() => {{ {PAGE_JS}\nreturn captcha() }})()");
     let mut state = "";
     // Pages can embed dozens of advertisements. A CAPTCHA is never deep among them.

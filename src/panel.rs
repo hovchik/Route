@@ -15,6 +15,8 @@ pub enum View {
     Edit,
     /// The developer tools in tools.rs.
     Lab,
+    /// What an AI app does in this window.
+    Ai,
 }
 
 pub struct Panel {
@@ -177,7 +179,7 @@ impl App {
             View::List => self.focus(if self.panel.macros.borrow().is_empty() { PRIMARY } else { LIST }),
             View::Edit => self.focus(NAME),
             View::Lab => self.focus(TOOL),
-            View::Live => {}
+            View::Live | View::Ai => {}
         }
     }
 
@@ -189,6 +191,8 @@ impl App {
 
     pub fn toggle_panel(&'static self) {
         match self.panel.view.get() {
+            View::Hidden if self.ai.on => self.show_panel(View::Ai),
+            View::Ai => self.show_panel(View::Hidden),
             View::Hidden => self.show_panel(View::List),
             View::Lab if self.playing().is_none() => self.show_panel(View::List),
             View::List => self.show_panel(View::Hidden),
@@ -204,6 +208,7 @@ impl App {
         match (self.panel.view.get(), auto) {
             (View::Hidden, _) => {}
             (View::Lab, _) => self.refresh_lab(),
+            (View::Ai, _) => self.refresh_ai(),
             (View::List, _) => {
                 *self.panel.macros.borrow_mut() = store::load_all();
                 let rows: Vec<_> = self.panel.macros.borrow().iter().map(|(m, last)| [m.name.clone(), when(m), result(last)].join(". ")).collect();
@@ -377,6 +382,7 @@ impl App {
         let mac = || self.selected(LIST).and_then(|i| self.panel.macros.borrow().get(i).map(|(m, _)| m.clone()));
         match (id, self.panel.view.get()) {
             (_, View::Lab) => self.lab_command(id),
+            (_, View::Ai) => self.ai_command(id),
             (PRIMARY, View::List) => self.start_recording(),
             (PRIMARY, View::Live) if self.playing().is_some_and(|p| p.person.get().is_some()) => self.go_on_after_person(true),
             (PRIMARY | CANCEL, View::Live) => self.stop_automation(),
@@ -490,6 +496,7 @@ impl App {
                 out.extend(foot_row(if person { &[PRIMARY, CANCEL] } else { &[PRIMARY] }, foot));
             }
             View::Lab => self.lab_layout(area, y, &mut out),
+            View::Ai => self.ai_layout(area, y, &mut out),
             View::Edit => {
                 row(NAME_LABEL, 18, 2);
                 row(NAME, 30, 10);
