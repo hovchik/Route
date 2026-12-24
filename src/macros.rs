@@ -14,6 +14,10 @@ pub enum Action {
     Choose(String, String),
     Check(bool),
     Enter,
+    /// Gives these files to the page, which asked for them after the step before.
+    Upload(Vec<String>),
+    /// A CAPTCHA. The run waits until a person has solved it.
+    Human,
     /// Something the user did that cannot be replayed. A macro with one of these cannot be saved.
     Unsupported(String),
 }
@@ -32,6 +36,15 @@ pub struct Target {
     pub up: u32,
 }
 
+/// Which embedded page a step belongs to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct Frame {
+    pub path: String,
+    pub name: String,
+    /// Origins of the pages around it, the nearest first.
+    pub parents: Vec<String>,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Step {
     #[serde(default)]
@@ -41,6 +54,11 @@ pub struct Step {
     pub origin: String,
     #[serde(default)]
     pub target: Option<Target>,
+    #[serde(default)]
+    pub frame: Option<Frame>,
+    /// Where the mouse was before, for menus that open under it.
+    #[serde(default)]
+    pub hover: Vec<Target>,
     /// Looks like buying, sending or deleting.
     #[serde(default)]
     pub risky: bool,
@@ -58,6 +76,9 @@ pub struct Macro {
     /// Program the schedule starts, so that moving Skiff can be noticed.
     #[serde(default)]
     pub exe: String,
+    /// Recorded in a private window, so it runs in one.
+    #[serde(default)]
+    pub private: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -69,7 +90,8 @@ pub struct LastRun {
 
 impl Step {
     pub fn new(action: Action) -> Step {
-        let mut s = Step { name: String::new(), action, origin: String::new(), target: None, risky: false, pause_ms: 0 };
+        let mut s = Step { name: String::new(), action, origin: String::new(), target: None, frame: None, hover: vec![],
+            risky: false, pause_ms: 0 };
         s.name = s.describe();
         s
     }
@@ -89,6 +111,11 @@ impl Step {
             Action::Check(true) => format!("Tick {on}"),
             Action::Check(false) => format!("Untick {on}"),
             Action::Enter => format!("Press Enter in {on}"),
+            Action::Upload(files) => {
+                let names: Vec<_> = files.iter().map(|f| f.rsplit(['\\', '/']).next().unwrap_or(f)).collect();
+                format!("Upload {}", short(&names.join(", ")))
+            }
+            Action::Human => "Wait until you solve the CAPTCHA".into(),
             Action::Unsupported(what) => what.clone(),
         }
     }
@@ -106,17 +133,18 @@ fn short(s: &str) -> String {
 /// Adds a recorded step, joining it with the previous one where both are the same action.
 pub fn push_step(steps: &mut Vec<Step>, step: Step) {
     if let Some(last) = steps.last_mut() {
-        let same_place = last.target == step.target && last.origin == step.origin;
+        let same_place = last.target == step.target && last.origin == step.origin && last.frame == step.frame;
         let replaces = match (&last.action, &step.action) {
             // Clicking into a field and typing in it is one step.
             (Action::Click | Action::Type(_), Action::Type(_)) => same_place,
             (Action::Choose(..), Action::Choose(..)) => same_place,
+            (Action::Human, Action::Human) => true,
             (Action::Unsupported(a), Action::Unsupported(b)) => a == b,
             _ => false,
         };
         if replaces {
-            let pause_ms = last.pause_ms;
-            *last = Step { pause_ms, ..step };
+            let (pause_ms, hover) = (last.pause_ms, std::mem::take(&mut last.hover));
+            *last = Step { pause_ms, hover, ..step };
             return;
         }
     }
@@ -279,6 +307,14 @@ mod tests {
         push_step(&mut s, on(Action::Click, "Next"));
         push_step(&mut s, on(Action::Click, "Next"));
         assert_eq!(s.len(), 4, "clicking twice is two steps");
+        push_step(&mut s, Step::new(Action::Human));
+        push_step(&mut s, Step::new(Action::Human));
+        assert_eq!(s.len(), 5, "a CAPTCHA is solved once, however many clicks it takes");
+        push_step(&mut s, Step { hover: vec![Target::default()], ..on(Action::Click, "Name") });
+        push_step(&mut s, on(Action::Type("x".into()), "Name"));
+        assert_eq!((s.len(), s[5].hover.len()), (6, 1), "the way to the field is kept");
+        push_step(&mut s, Step { frame: Some(Frame::default()), ..on(Action::Type("y".into()), "Name") });
+        assert_eq!(s.len(), 7, "the same field in an embedded page is another field");
     }
 
     #[test]
@@ -288,6 +324,7 @@ mod tests {
         assert_eq!(s.describe(), "Choose \"Text\" in Year");
         assert!(serde_json::from_str::<Step>(r#"{"action":"Click","origin":"x","target":null}"#).is_ok());
         assert!(serde_json::from_str::<Step>(r#"{"action":"Explode"}"#).is_err());
+        assert_eq!(Step::new(Action::Upload(vec![r"C:\a\b.pdf".into(), "c.txt".into()])).name, "Upload b.pdf, c.txt");
     }
 
     #[test]
@@ -322,7 +359,7 @@ mod tests {
 
     #[test]
     fn task_definition_escapes_names_and_lists_days() {
-        let m = Macro { id: "ab".into(), name: "R&D <x>".into(), steps: vec![], exe: String::new(),
+        let m = Macro { id: "ab".into(), name: "R&D <x>".into(), steps: vec![], exe: String::new(), private: false,
             schedule: Some(Schedule { repeat: Repeat::Weekly, at: time(0, 0, 0, 9, 0), days: 0b101 }) };
         let x = task_xml(&m, r"C:\a & b\skiff.exe", time(2026, 12, 24, 10, 0)).unwrap();
         assert!(x.contains("R&amp;D &lt;x&gt;") && x.contains(r"<Command>C:\a &amp; b\skiff.exe</Command>"));

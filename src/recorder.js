@@ -1,6 +1,12 @@
 (() => {
-  if (window !== top || self.skiffOn) return;
+  if (self.skiffOn) return;
   self.skiffOn = true;
+  if (CAPTCHA.test(location.href)) {
+    const solving = ev => { if (ev.isTrusted) skiffRec(JSON.stringify({ action: 'Human' })) };
+    for (const type of ['click', 'keydown']) addEventListener(type, solving, true);
+    return;
+  }
+  const embedded = window !== top;
   const SECRET = /pass(?!enger|port|ive|age)|pwd|otp(?![a-z])|one.?time|pin(?![a-z])|pin.?code|cvv|cvc|csc|card.?(num|no)|(security|verification|auth\w*|sms|login).?code|\bcc-|2fa|mfa/i;
   // A hint for the review, not a guarantee.
   const RISKY = /\b(buy|pay|order|purchase|checkout|check out|send|submit|post|publish|share|delete|remove|erase|transfer|confirm|cancel|unsubscribe|approve|sign)\b/i;
@@ -39,8 +45,21 @@
     for (let r = root; r instanceof ShadowRoot; r = r.host.getRootNode()) hosts.unshift(path(r.host));
     return { css, tag, path: path(e), hosts, text: nameOf(e), ...row(e, risky) };
   };
-  const send = (action, e, risky = false) => skiffRec(JSON.stringify({
-    action, risky, origin: location.origin, target: e ? target(e, risky) : null }));
+  /** Where the mouse rested lately. A menu may have opened there, and closes again before the step is replayed. */
+  let trail = [];
+  const wayTo = e => trail.map(t => t.e).filter(h => h.isConnected && !e.contains(h)).slice(-4).map(h => {
+    // Only the place, not what it says: the user did not choose to record this.
+    const { css, path, hosts } = target(h, false);
+    return { css: css.filter(s => s[0] === '#'), tag: '', path, hosts, text: '', row: '' };
+  });
+  const send = (action, e, risky = false) => {
+    // A sandboxed page has no origin that could be checked again.
+    if (embedded && self.origin === 'null') { action = { Unsupported: 'Using sandboxed content' }; e = null }
+    skiffRec(JSON.stringify({
+      action, risky, origin: embedded ? self.origin : location.origin, target: e ? target(e, risky) : null,
+      frame: embedded ? { path: location.pathname, name: window.name, parents: [...location.ancestorOrigins] } : null,
+      hover: e && (action === 'Click' || action.Check !== undefined) ? wayTo(e) : [] }));
+  };
   const unsupported = why => send({ Unsupported: why });
   const submits = e => e.form?.method === 'post' && e.matches('button:not([type=button],[type=reset]),input[type=submit],input[type=image]');
   /** Once a password field, always one: "show password" turns it into a text field. */
@@ -54,7 +73,7 @@
   const field = e => {
     if (!isField(e) || e.disabled) return;
     if (e.type === 'checkbox' || e.type === 'radio') return send({ Check: e.checked }, e);
-    if (e.type === 'file') return unsupported('Choosing a file');
+    if (e.type === 'file') return; // Skiff's own file dialog records it
     if (secret(e)) {
       if (sent.get(e) !== e.value) { sent.set(e, e.value); unsupported('Typing a password, card detail or code') }
       return;
@@ -71,6 +90,15 @@
   const on = (type, f) => addEventListener(type, ev => { if (ev.isTrusted) f(ev, ev.composedPath()[0]) }, true);
   const editable = e => e instanceof Element && e.isContentEditable ? (() => { while (e.parentElement?.isContentEditable) e = e.parentElement; return e })() : e;
 
+  on('mouseover', (_, raw) => {
+    if (!(raw instanceof Element)) return;
+    const words = [...raw.childNodes].some(n => n.nodeType === 3 && n.data.trim());
+    const e = raw.closest(INTERACTIVE + ',[aria-haspopup]') || (words ? raw : null), last = trail.at(-1), now = performance.now();
+    if (e === last?.e) return;
+    if (last && !last.left) { last.left = now; if (now - last.at < 80) trail.pop() } // only passing by
+    if (e) trail = [...trail.filter(t => t.e !== e), { e, at: now }].slice(-6);
+  });
+  on('drop', ev => { if (ev.dataTransfer?.files.length) unsupported('Dropping a file. Use the upload button instead') });
   on('focusin', (_, e) => {
     markPasswords();
     // A change inside a web component is not announced outside it.
@@ -82,6 +110,7 @@
     e = editable(e); if (e instanceof Element && isField(e)) { sent.delete(e); start.set(e, e.isContentEditable ? e.innerText : e.value) } });
   on('focusout', (_, e) => { e = editable(e); if (e.isContentEditable) field(e) });
   on('change', (_, e) => field(e));
+  let ofLabel = null;
   on('click', (ev, raw) => {
     markPasswords();
     if (!(raw instanceof Element) || raw === document.body || raw === document.documentElement) return;
@@ -89,8 +118,12 @@
     if (!e.isContentEditable) e = raw.closest(INTERACTIVE) || raw;
     // Enter in a form also "clicks" its submit button. The Enter key itself is recorded.
     if (ev.detail === 0 && e !== e.getRootNode().activeElement) return;
-    if (e.localName === 'label' && e.control) return; // the control gets its own event
-    if (e.matches('select,option,input[type=checkbox],input[type=radio],input[type=file]')) return;
+    if (e.localName === 'label' && e.control) {
+      if (e.control.type !== 'file') return; // the control gets its own event
+      ofLabel = e.control; // often hidden, so the label is what can be clicked
+      setTimeout(() => ofLabel = null);
+    } else if (e === ofLabel) return;
+    if (e.matches('select,option,input[type=checkbox],input[type=radio]')) return;
     if (isField(e) && secret(e)) return;
     send('Click', e, !isField(e) && (RISKY.test(nameOf(e)) || !!submits(e)));
   });
@@ -123,8 +156,4 @@
     if (!secret(e)) send('Enter', e, e.form ? e.form.method === 'post' : !search);
   });
   addEventListener('pagehide', sentByEnter, true);
-  // Clicks inside embedded frames are not visible here, only the focus moving there.
-  addEventListener('blur', () => setTimeout(() => {
-    if (document.activeElement?.localName === 'iframe') unsupported('Using content embedded from another page');
-  }), true);
 })();

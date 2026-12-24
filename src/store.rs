@@ -6,7 +6,7 @@ use crate::macros::*;
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::PathBuf;
 use windows::Win32::Foundation::*;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::TaskScheduler::*;
 use windows::Win32::System::Variant::VARIANT;
@@ -166,6 +166,23 @@ pub fn notify(hwnd: HWND, message: u32, icon: HICON, title: &str, text: &str) ->
     put(&mut n.szInfoTitle, title);
     put(&mut n.szInfo, text);
     unsafe { Shell_NotifyIconW(NIM_ADD, &n) }.as_bool()
+}
+
+/// Shows the Windows file dialog. Empty if the user takes nothing.
+pub fn choose_files(owner: HWND, many: bool) -> Vec<String> {
+    let choose = || unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | if many { FOS_ALLOWMULTISELECT } else { Default::default() })?;
+        dialog.Show(Some(owner))?;
+        let items = dialog.GetResults()?;
+        (0..items.GetCount()?).map(|i| {
+            let name = items.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string();
+            CoTaskMemFree(Some(name.0 as _));
+            Ok(path?)
+        }).collect::<Result<Vec<String>>>()
+    };
+    choose().unwrap_or_default()
 }
 
 pub fn remove_notice(hwnd: HWND) {

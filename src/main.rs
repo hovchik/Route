@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod automation;
+mod engine;
 mod macros;
 mod panel;
 mod policy;
@@ -39,6 +40,8 @@ const MSG_INSECURE: u32 = WM_APP + 3;
 const MSG_BROWSER_DIED: u32 = WM_APP + 4;
 const MSG_NOTICE: u32 = WM_APP + 5;
 const MSG_HOME: u32 = WM_APP + 6;
+const MSG_CHOOSER: u32 = WM_APP + 7;
+const MSG_NO_RECORDING: u32 = WM_APP + 8;
 
 // Notification results, WM_USER + 4 and + 5.
 const NIN_BALLOONTIMEOUT: u32 = 0x404;
@@ -137,6 +140,8 @@ impl Tab {
 
 struct App {
     private: bool,
+    /// Runs a private macro, which must not share the sign-ins of open private windows.
+    apart: bool,
     /// Started by the scheduler to run one macro.
     unattended: bool,
     exit_code: Cell<i32>,
@@ -186,13 +191,13 @@ fn text(f: impl FnOnce(*mut PWSTR) -> Result<()>) -> String {
 }
 
 fn main() -> Result<()> {
-    let (mut private, mut show_macros, mut run, mut url) = (false, false, None, None);
+    let (mut private, mut show_macros, mut quiet, mut run, mut url) = (false, false, false, None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--private" => private = true,
             "--macros" => show_macros = true,
-            "--macro" => run = Some(args.next().unwrap_or_default()),
+            "--macro" | "--run" => (quiet, run) = (arg == "--macro", Some(args.next().unwrap_or_default())),
             _ => url = policy::resolve_input(&arg),
         }
     }
@@ -202,11 +207,13 @@ fn main() -> Result<()> {
     };
     let code = unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let app = App::create(private && run.is_none(), run.is_some())?;
+        let app = App::create(private, run.as_ref().is_some_and(|m| m.private), quiet)?;
         app.start_engine();
         app.new_tab(url.as_deref().unwrap_or(BLANK), true);
         if let Some(mac) = run {
             app.play(mac);
+        }
+        if quiet {
             // Behind the other windows, so it does not get in the way.
             let _ = SetWindowPos(app.hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         } else {
@@ -235,7 +242,7 @@ fn main() -> Result<()> {
 }
 
 impl App {
-    unsafe fn create(private: bool, unattended: bool) -> Result<&'static App> {
+    unsafe fn create(private: bool, apart: bool, unattended: bool) -> Result<&'static App> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let icon = LoadIconW(Some(instance), PCWSTR(1 as _)).or_else(|_| LoadIconW(None, IDI_APPLICATION))?;
@@ -257,7 +264,8 @@ impl App {
             let tips = CreateWindowExW(WS_EX_TOPMOST, w!("tooltips_class32"), None, WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
                 0, 0, 0, 0, Some(hwnd), None, Some(instance), None)?;
             let mut app = App {
-                private,
+                private: private || apart,
+                apart,
                 unattended,
                 exit_code: Cell::new(0),
                 start_error: RefCell::default(),
@@ -266,7 +274,7 @@ impl App {
                 address: HWND::default(),
                 tips,
                 icon,
-                theme: Cell::new(ui::Theme::load(private)),
+                theme: Cell::new(ui::Theme::load(private || apart)),
                 fonts: Cell::default(),
                 hot_tab: Cell::default(),
                 hot_caption: Cell::default(),
@@ -417,6 +425,9 @@ impl App {
             let env = env.cast::<ICoreWebView2Environment10>()?;
             let options = env.CreateCoreWebView2ControllerOptions()?;
             options.SetIsInPrivateModeEnabled(self.private)?;
+            if self.apart {
+                options.SetProfileName(w!("Macro"))?;
+            }
             env.CreateCoreWebView2ControllerWithOptions(self.hwnd, &options, &done)
         };
         if let Err(e) = start() {
@@ -997,10 +1008,7 @@ impl App {
                 Command::Reload => if let Some((_, w)) = view && w.Reload().is_ok() { self.record_command(&tab, Action::Reload) },
                 Command::NewWindow | Command::PrivateWindow => {
                     let args: &[&str] = if command == Command::PrivateWindow { &["--private"] } else { &[] };
-                    let opened = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn());
-                    if let Err(e) = opened {
-                        self.ask(&format!("Could not open a new window.\n\n{e}"), MB_OK | MB_ICONERROR);
-                    }
+                    self.open_window(args);
                 }
                 Command::Downloads => if let Some(w) = view.and_then(|(_, w)| w.cast::<ICoreWebView2_9>().ok()) {
                     let _ = w.OpenDefaultDownloadDialog();
@@ -1035,6 +1043,13 @@ impl App {
         let start = || unsafe { web.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile2>()?.ClearBrowsingDataAll(&done) };
         if let Err(e) = start() {
             failed(e);
+        }
+    }
+
+    fn open_window(&self, args: &[&str]) {
+        let opened = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(args).spawn());
+        if let Err(e) = opened {
+            self.ask(&format!("Could not open a new window.\n\n{e}"), MB_OK | MB_ICONERROR);
         }
     }
 
@@ -1114,7 +1129,6 @@ impl App {
             }
             let _ = EnableWindow(self.ctl(ID_BACK), nav(&|w, p| w.CanGoBack(p)));
             let _ = EnableWindow(self.ctl(ID_FORWARD), nav(&|w, p| w.CanGoForward(p)));
-            let _ = EnableWindow(self.ctl(ID_REC), !self.private);
         }
     }
 
@@ -1449,7 +1463,7 @@ impl App {
             Some(("New tab\tCtrl+T", NewTab, true)), Some(("New window\tCtrl+N", NewWindow, true)),
             Some(("New private window\tCtrl+Shift+N", PrivateWindow, true)), None,
             Some(("Macros\tCtrl+Shift+M", Macros, true)),
-            Some((if recording { "Stop macro" } else { "Record a macro" }, Record, !self.private)), None,
+            Some((if recording { "Stop macro" } else { "Record a macro" }, Record, true)), None,
             Some(("Downloads\tCtrl+J", Downloads, true)), Some(("Delete browsing data…\tCtrl+Shift+Del", ClearData, true)),
             Some(("Full screen\tF11", Fullscreen, true)), None,
             Some(("Developer tools\tF12", DevTools, page)), Some(("Inspect an element\tCtrl+Shift+C", Inspect, page)),
@@ -1729,8 +1743,23 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         MSG_KEY => if let Some(c) = command(w.0, l.0) { app.run(c) },
         MSG_CLOSE_TAB => if l.0 != 2 || app.tabs.borrow().len() > 1 || app.may_discard() { app.close_now(w.0) },
         MSG_HOME => app.open_home_row(),
+        MSG_CHOOSER => app.choose_files(),
+        MSG_NO_RECORDING => {
+            app.show_panel(View::List);
+            app.ask("Recording could not start in this tab.", MB_OK | MB_ICONERROR);
+        }
         MSG_INSECURE => app.warn_insecure(w.0),
         MSG_BROWSER_DIED => app.browser_died(),
+        // A run waits for a person.
+        MSG_NOTICE if app.playing().is_some() || !app.unattended => if l.0 as u32 == NIN_BALLOONUSERCLICK && let Some(play) = app.playing() {
+            app.activate(&play.tab);
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                let _ = SetForegroundWindow(hwnd);
+            }
+        },
         MSG_NOTICE => match l.0 as u32 {
             NIN_BALLOONUSERCLICK => {
                 if let Ok(exe) = std::env::current_exe() {

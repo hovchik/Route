@@ -18,3 +18,12 @@ const shown = e => visible(e) || (e.labels?.[0] && visible(e.labels[0]));
 /** Text of the row or card around an element, `up` levels above it. */
 const rowOf = (e, up) => { for (; up > 0 && e; up--) e = e.parentElement; return clean(e?.innerText, 300) };
 const valueOf = e => (e.isContentEditable ? e.innerText : e.value).replace(/\s+/g, ' ').trim();
+const CAPTCHA = /\/recaptcha\/(api2|enterprise)\/|\/\/([\w-]+\.)*(hcaptcha\.com|challenges\.cloudflare\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com)\//;
+/** 'open' while a CAPTCHA waits for a person, 'solved' after that. Skiff never answers one itself. */
+const captcha = () => {
+  const big = e => { const r = e?.getBoundingClientRect(); return !!r && r.width >= 200 && r.height >= 50 && visible(e) };
+  const answers = [...document.querySelectorAll('[name=g-recaptcha-response],[name=h-captcha-response],[name=cf-turnstile-response]')];
+  if (answers.some(e => e.value)) return 'solved';
+  return [...document.querySelectorAll('iframe')].some(f => CAPTCHA.test(f.src) && !/size=invisible/.test(f.src) && big(f))
+    || answers.some(e => e.name === 'cf-turnstile-response' && big(e.parentElement)) ? 'open' : '';
+};
