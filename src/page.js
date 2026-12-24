@@ -18,6 +18,14 @@ const shown = e => visible(e) || (e.labels?.[0] && visible(e.labels[0]));
 /** Text of the row or card around an element, `up` levels above it. */
 const rowOf = (e, up) => { for (; up > 0 && e; up--) e = e.parentElement; return clean(e?.innerText, 300) };
 const valueOf = e => (e.isContentEditable ? e.innerText : e.value).replace(/\s+/g, ' ').trim();
+const SECRET = /pass(?!enger|port|ive|age)|pwd|otp(?![a-z])|one.?time|pin(?![a-z])|pin.?code|cvv|cvc|csc|card.?(num|no)|(security|verification|auth\w*|sms|login).?code|\bcc-|2fa|mfa/i;
+/** Passwords, card details and codes, as far as the field says so. */
+const looksSecret = e => e.type === 'password' || SECRET.test([e.autocomplete, e.name, e.id, e.getAttribute('placeholder'), nameOf(e)].join(' '));
+// A hint, not a guarantee.
+const RISKY = /\b(buy|pay|order|purchase|checkout|check out|send|submit|post|publish|share|delete|remove|erase|transfer|confirm|cancel|unsubscribe|approve|sign)\b/i;
+const submits = e => e.form?.method === 'post' && e.matches('button:not([type=button],[type=reset]),input[type=submit],input[type=image]');
+/** A click on it may buy, send or delete something. */
+const looksRisky = e => !isField(e) && (RISKY.test(nameOf(e)) || !!submits(e));
 const CAPTCHA = /\/recaptcha\/(api2|enterprise)\/|\/\/([\w-]+\.)*(hcaptcha\.com|challenges\.cloudflare\.com|arkoselabs\.com|funcaptcha\.com|geetest\.com)\//;
 /** 'open' while a CAPTCHA waits for a person, 'solved' after that. Skiff never answers one itself. */
 const captcha = () => {

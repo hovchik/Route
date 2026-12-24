@@ -142,6 +142,7 @@ pub enum Command {
     Inspect,
     Console,
     Lab,
+    ConnectAi,
 }
 
 pub fn command_for(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Command> {

@@ -39,7 +39,7 @@ const MAX_ROWS: usize = 500;
 #[derive(Default)]
 pub struct Lab {
     macros: RefCell<Vec<Macro>>,
-    results: RefCell<Vec<Row>>,
+    pub results: RefCell<Vec<Row>>,
     status: RefCell<String>,
     /// A break test or twin run is under way.
     running: Cell<bool>,
@@ -107,7 +107,7 @@ fn error_text(details: &Value) -> String {
 }
 
 impl Watch {
-    fn new(fault: Fault) -> Watch {
+    pub fn new(fault: Fault) -> Watch {
         Watch { fault, seen: RefCell::default(), open: RefCell::default(), held: RefCell::default(), last: Cell::new(Instant::now()), looking: Cell::default(), looked: Cell::default() }
     }
 
@@ -121,10 +121,26 @@ impl Watch {
         matches!(self.fault, Fault::Fail(_) | Fault::Slow(_))
     }
 
+    /// A script waits for an answer.
+    pub fn waiting(&self) -> bool {
+        let seen = self.seen.borrow();
+        self.open.borrow().values().any(|(i, _)| seen.requests[*i].script && seen.requests[*i].status.is_none())
+    }
+
+    /// Errors and failed requests so far.
+    pub fn problems(&self) -> Vec<String> {
+        let seen = self.seen.borrow();
+        let requests = seen.requests.iter().filter_map(|r| match r.status {
+            Some(0) => Some(format!("No answer: {}", r.key)),
+            Some(s) if s >= 400 => Some(format!("Answer {s}: {}", r.key)),
+            _ => None,
+        });
+        seen.errors.iter().map(|e| format!("Error: {e}")).chain(requests).take(100).collect()
+    }
+
     /// Something is still going on, or was until a moment ago, or the page was not read since then.
     pub fn busy(&self, since: Instant) -> bool {
-        let seen = self.seen.borrow();
-        !self.held.borrow().is_empty() || self.open.borrow().values().any(|(i, _)| seen.requests[*i].script && seen.requests[*i].status.is_none()) || self.last.get().elapsed() < Duration::from_secs(1)
+        !self.held.borrow().is_empty() || self.waiting() || self.last.get().elapsed() < Duration::from_secs(1)
             || self.looked.get().is_none_or(|t| t < since)
     }
 
@@ -255,7 +271,7 @@ impl App {
         self.rows_changed();
     }
 
-    fn rows_changed(&self) {
+    pub fn rows_changed(&self) {
         let rows: Vec<_> = self.lab.results.borrow().iter().map(|r| format!("{}. {}", r.text, r.note.replace('\n', ". "))).collect();
         self.fill_list(RESULTS, &rows, None);
     }
@@ -272,6 +288,10 @@ impl App {
     }
 
     pub fn toggle_lab(&'static self) {
+        if self.ai.on {
+            self.ask("Macros and the Lab are not available in the window of an AI app.", MB_OK | MB_ICONINFORMATION);
+            return;
+        }
         match self.panel.view.get() {
             View::Lab => self.close_lab(),
             View::Hidden | View::List => {
