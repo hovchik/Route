@@ -103,6 +103,7 @@ pub struct Fonts {
     pub title: HFONT,
     pub icon: HFONT,
     pub small_icon: HFONT,
+    pub code: HFONT,
 }
 
 impl Fonts {
@@ -120,12 +121,16 @@ impl Fonts {
                 *to = from;
             }
             let small = LOGFONTW { lfHeight: icon.lfHeight * 10 / 16, ..icon };
-            Fonts { text: CreateFontIndirectW(&base), title: CreateFontIndirectW(&title), icon: CreateFontIndirectW(&icon), small_icon: CreateFontIndirectW(&small) }
+            let mut code = LOGFONTW { lfFaceName: [0; 32], ..base };
+            for (to, from) in code.lfFaceName.iter_mut().zip("Consolas".encode_utf16()) {
+                *to = from;
+            }
+            Fonts { code: CreateFontIndirectW(&code), text: CreateFontIndirectW(&base), title: CreateFontIndirectW(&title), icon: CreateFontIndirectW(&icon), small_icon: CreateFontIndirectW(&small) }
         }
     }
 
     pub fn free(&self) {
-        for f in [self.text, self.title, self.icon, self.small_icon] {
+        for f in [self.text, self.title, self.icon, self.small_icon, self.code] {
             let _ = unsafe { DeleteObject(f.into()) };
         }
     }

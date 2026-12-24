@@ -22,8 +22,15 @@ const CAPTCHA = /\/recaptcha\/(api2|enterprise)\/|\/\/([\w-]+\.)*(hcaptcha\.com|
 /** 'open' while a CAPTCHA waits for a person, 'solved' after that. Skiff never answers one itself. */
 const captcha = () => {
   const big = e => { const r = e?.getBoundingClientRect(); return !!r && r.width >= 200 && r.height >= 50 && visible(e) };
-  const answers = [...document.querySelectorAll('[name=g-recaptcha-response],[name=h-captcha-response],[name=cf-turnstile-response]')];
-  if (answers.some(e => e.value)) return 'solved';
-  return [...document.querySelectorAll('iframe')].some(f => CAPTCHA.test(f.src) && !/size=invisible/.test(f.src) && big(f))
-    || answers.some(e => e.name === 'cf-turnstile-response' && big(e.parentElement)) ? 'open' : '';
+  const ANSWER = '[name=g-recaptcha-response],[name=h-captcha-response],[name=cf-turnstile-response]';
+  const answers = [...document.querySelectorAll(ANSWER)];
+  // Each one has its own answer, next to it. A page can have several.
+  const answered = f => {
+    let box = f.parentElement;
+    while (box && !box.querySelector(ANSWER)) box = box.parentElement;
+    return !!box && [...box.querySelectorAll(ANSWER)].every(e => e.value);
+  };
+  const open = [...document.querySelectorAll('iframe')].some(f => CAPTCHA.test(f.src) && !/size=invisible/.test(f.src) && big(f) && !answered(f))
+    || answers.some(e => e.name === 'cf-turnstile-response' && !e.value && big(e.parentElement));
+  return open ? 'open' : answers.some(e => e.value) ? 'solved' : '';
 };

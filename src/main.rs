@@ -2,10 +2,12 @@
 
 mod automation;
 mod engine;
+mod lab;
 mod macros;
 mod panel;
 mod policy;
 mod store;
+mod tools;
 mod ui;
 
 use std::cell::{Cell, OnceCell, RefCell};
@@ -51,9 +53,13 @@ const TIMER_SLEEP: usize = 1;
 const TIMER_PLAY: usize = 2;
 const TIMER_NOTICE: usize = 3;
 const TIMER_THEME: usize = 4;
+const TIMER_CSS: usize = 5;
+const TIMER_JS: usize = 6;
+const TIMER_TRAIL: usize = 7;
 
 /// Result of a run the user stopped.
 const STOPPED: &str = "Stopped by you.";
+const DIED: &str = "The browser engine stopped.";
 
 const ID_TABS: usize = 100;
 const ID_NEW: usize = 101;
@@ -163,6 +169,7 @@ struct App {
     secure: Cell<&'static str>,
     auto: RefCell<Option<Auto>>,
     panel: panel::Panel,
+    lab: tools::Lab,
     env: RefCell<Option<ICoreWebView2Environment>>,
     tabs: RefCell<Vec<Rc<Tab>>>,
     active: Cell<usize>,
@@ -283,6 +290,7 @@ impl App {
                 secure: Cell::new(""),
                 auto: RefCell::default(),
                 panel: Default::default(),
+                lab: Default::default(),
                 env: RefCell::default(),
                 tabs: RefCell::default(),
                 active: Cell::new(0),
@@ -666,7 +674,7 @@ impl App {
         }
     }
 
-    fn nav_completed(&self, tab: &Rc<Tab>, args: &ICoreWebView2NavigationCompletedEventArgs) -> Result<()> {
+    fn nav_completed(&'static self, tab: &Rc<Tab>, args: &ICoreWebView2NavigationCompletedEventArgs) -> Result<()> {
         unsafe {
             let mut status = COREWEBVIEW2_WEB_ERROR_STATUS::default();
             args.WebErrorStatus(&mut status)?;
@@ -679,6 +687,7 @@ impl App {
             if navigation == tab.navigation.get() {
                 tab.loading.set(false);
                 tab.leaving.set(false);
+                self.lab_page_ready(tab);
             }
             if flag(|p| args.IsSuccess(p)) || http != 0 {
                 tab.tried.borrow_mut().clear();
@@ -716,7 +725,8 @@ impl App {
     }
 
     fn browser_died(&'static self) {
-        self.end_play("The browser engine stopped.");
+        self.unhook();
+        self.end_play(DIED);
         if self.recording().is_some() {
             self.stop_recording();
         }
@@ -859,6 +869,7 @@ impl App {
             return;
         }
         tab.closed.set(true);
+        self.lab_tab_closed(id);
         if self.recording().is_some_and(|r| r.tab.id == id) {
             self.end_recording();
             self.show_panel(View::List);
@@ -904,7 +915,7 @@ impl App {
         let tabs = self.tabs.borrow().clone();
         for tab in tabs.into_iter().filter(|t| t.id != self.active.get()) {
             let Some((_, web)) = tab.view() else { continue };
-            match policy::tab_action(tab.idle_since.get().elapsed(), tab.asleep(), tab.busy(), tab.dirty.get()) {
+            match policy::tab_action(tab.idle_since.get().elapsed(), tab.asleep(), tab.busy() || self.in_lab(tab.id), tab.dirty.get()) {
                 TabAction::Keep => {}
                 TabAction::Unload => drop_view(&tab),
                 TabAction::Sleep => {
@@ -1021,6 +1032,7 @@ impl App {
                 Command::DevTools => if let Some((_, w)) = view && !tab.home.get() { let _ = w.OpenDevToolsWindow(); },
                 Command::Inspect => self.engine_key(0x43),
                 Command::Console => self.engine_key(0x4A),
+                Command::Lab => self.toggle_lab(),
             }
         }
     }
@@ -1134,15 +1146,15 @@ impl App {
 
     /// The controls of this window, without the web pages.
     fn controls(&self) -> Vec<(usize, HWND)> {
-        (ID_TABS..=panel::STATUS + 1).map(|id| (id, self.ctl(id))).filter(|(_, c)| !c.is_invalid()).collect()
+        (ID_TABS..=tools::RESULTS).map(|id| (id, self.ctl(id))).filter(|(_, c)| !c.is_invalid()).collect()
     }
 
     fn set_font(&self) {
         let fonts = ui::Fonts::load(unsafe { GetDpiForWindow(self.hwnd) });
         for (id, c) in self.controls() {
-            let font = if id == panel::TITLE || id == panel::HOME_TITLE { fonts.title } else { fonts.text };
+            let font = match id { panel::TITLE | panel::HOME_TITLE => fonts.title, tools::CSS | tools::JS => fonts.code, _ => fonts.text };
             self.send(c, WM_SETFONT, font.0 as usize, 1);
-            if [panel::LIST, panel::STEPS, panel::HOME].contains(&id) {
+            if panel::LISTS.contains(&id) {
                 self.send(c, LB_SETITEMHEIGHT, 0, self.row_height(id) as isize);
             }
         }
@@ -1157,7 +1169,7 @@ impl App {
         for (id, c) in self.controls() {
             // Buttons and tabs are drawn here, the rest follows the system theme.
             if ![ID_TABS].contains(&id) {
-                theme.apply_control(c, [panel::REPEAT, panel::DATE, panel::CLOCK].contains(&id));
+                theme.apply_control(c, panel::COMBOS.contains(&id));
             }
         }
         let _ = unsafe { RedrawWindow(Some(self.hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME) };
@@ -1212,7 +1224,7 @@ impl App {
             shown.push((ID_ADDRESS, at(x + px(4), pill.top + px(7), pill.right - px(12) - x, h - px(12))));
             shown.extend(self.panel_layout(RECT { left: page.right, right: area.right, ..page }));
             // Text fields sit inside the frame that `field_frame` draws around them.
-            for (_, r) in shown.iter_mut().filter(|(id, _)| [panel::NAME, panel::STEP].contains(id)) {
+            for (_, r) in shown.iter_mut().filter(|(id, _)| panel::FIELDS.contains(id)) {
                 *r = RECT { left: r.left + px(8), top: r.top + px(6), right: r.right - px(8), bottom: r.bottom - px(5) };
             }
         }
@@ -1243,7 +1255,8 @@ impl App {
         if self.fullscreen.get().is_some() {
             return area;
         }
-        let panel = if self.panel.view.get() == View::Hidden { 0 } else { self.px(panel::WIDTH).min(area.right * 2 / 3) };
+        let width = match self.panel.view.get() { View::Hidden => 0, View::Lab => panel::LAB_WIDTH, _ => panel::WIDTH };
+        let panel = self.px(width).min(area.right * 2 / 3);
         RECT { top: self.px(40 + 44) + 1, right: area.right - panel, ..area }
     }
 
@@ -1293,6 +1306,16 @@ impl App {
     /// Shortcuts and tab clicks that the standard controls do not handle.
     fn pre_translate(&'static self, msg: &MSG) -> bool {
         match msg.message {
+            // These fields would keep Tab for themselves, and take Escape for closing the window.
+            WM_KEYDOWN if [tools::CSS, tools::JS].map(|id| self.ctl(id)).contains(&msg.hwnd)
+                && [VK_TAB, VK_ESCAPE].contains(&VIRTUAL_KEY(msg.wParam.0 as u16)) && unsafe { GetKeyState(VK_CONTROL.0 as i32) } >= 0 =>
+            {
+                if msg.wParam.0 as u16 == VK_TAB.0 {
+                    let back = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+                    let _ = unsafe { GetNextDlgTabItem(self.hwnd, Some(msg.hwnd), back).and_then(|c| SetFocus(Some(c))) };
+                }
+                true
+            }
             WM_KEYDOWN | WM_SYSKEYDOWN => self.shortcut(msg.wParam.0 as u32),
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if msg.hwnd == self.tab_bar => self.hit_tab(msg.lParam).is_some_and(|h| h.1),
             WM_LBUTTONUP | WM_MBUTTONUP if msg.hwnd == self.tab_bar => match self.hit_tab(msg.lParam) {
@@ -1336,7 +1359,7 @@ impl App {
         let focused = unsafe { GetFocus() };
         let ring = |id| if focused == self.ctl(id) { (t.accent, px(2)) } else { (t.line, 1) };
         ui::rounded(dc, &self.pill(area), px(16), t.field, Some(ring(ID_ADDRESS)));
-        for id in [panel::NAME, panel::STEP] {
+        for id in panel::FIELDS {
             if let Some(r) = self.field_frame(id) {
                 ui::rounded(dc, &r, px(5), t.field, Some(ring(id)));
             }
@@ -1467,7 +1490,7 @@ impl App {
             Some(("Downloads\tCtrl+J", Downloads, true)), Some(("Delete browsing data…\tCtrl+Shift+Del", ClearData, true)),
             Some(("Full screen\tF11", Fullscreen, true)), None,
             Some(("Developer tools\tF12", DevTools, page)), Some(("Inspect an element\tCtrl+Shift+C", Inspect, page)),
-            Some(("Console\tCtrl+Shift+J", Console, page)),
+            Some(("Console\tCtrl+Shift+J", Console, page)), Some(("Lab\tCtrl+Shift+L", Lab, true)),
         ];
         let chosen = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
@@ -1662,7 +1685,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
             let t = app.theme.get();
             let (dc, id) = (HDC(w.0 as _), unsafe { GetDlgCtrlID(HWND(l.0 as _)) } as usize);
-            let field = msg == WM_CTLCOLOREDIT || (msg == WM_CTLCOLORLISTBOX && ![panel::LIST, panel::STEPS, panel::HOME].contains(&id));
+            let field = msg == WM_CTLCOLOREDIT || (msg == WM_CTLCOLORLISTBOX && !panel::LISTS.contains(&id));
             let quiet = msg == WM_CTLCOLORSTATIC && id != panel::TITLE && id != panel::HOME_TITLE;
             unsafe {
                 SetTextColor(dc, if quiet { t.dim } else { t.text });
@@ -1674,7 +1697,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let item = unsafe { &*(l.0 as *const DRAWITEMSTRUCT) };
             match item.CtlID as usize {
                 ID_SECURE => app.draw_secure(item),
-                panel::LIST | panel::STEPS | panel::HOME => app.draw_row(item),
+                id if panel::LISTS.contains(&id) => app.draw_row(item),
                 _ => return default(),
             }
             return LRESULT(1);
@@ -1701,6 +1724,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 f if f == app.address => app.open_address(),
                 f if f == app.ctl(panel::HOME) => app.open_home_row(),
                 f if f == app.ctl(panel::LIST) => app.panel_command(panel::RUN),
+                f if f == app.ctl(tools::RESULTS) => app.open_row(),
                 f if app.send(f, WM_GETDLGCODE, 0, 0) as u32 & DLGC_BUTTON != 0 => { app.send(f, BM_CLICK, 0, 0); }
                 _ => {}
             },
@@ -1711,7 +1735,7 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 app.focus_page();
             },
-            (ID_ADDRESS | panel::NAME | panel::STEP, code @ (EN_SETFOCUS | EN_KILLFOCUS)) => {
+            (id, code @ (EN_SETFOCUS | EN_KILLFOCUS)) if id == ID_ADDRESS || panel::FIELDS.contains(&id) => {
                 if w.0 & 0xFFFF == ID_ADDRESS && code == EN_SETFOCUS {
                     app.address_focused.set(true);
                 }
@@ -1721,6 +1745,9 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             (panel::STEPS, LBN_SELCHANGE) => app.step_selected(),
             (panel::LIST, LBN_DBLCLK) => app.panel_command(panel::EDIT),
             (panel::REPEAT, CBN_SELCHANGE) => app.layout(),
+            (id @ (tools::CSS | tools::JS), EN_CHANGE) => app.code_changed(id),
+            (tools::TOOL, CBN_SELCHANGE) => app.tool_changed(),
+            (tools::RESULTS, LBN_DBLCLK) => app.open_row(),
             (ID_NEW, BN_CLICKED) => app.run(Command::NewTab),
             (ID_BACK, BN_CLICKED) => app.run(Command::Back),
             (ID_FORWARD, BN_CLICKED) => app.run(Command::Forward),
@@ -1733,6 +1760,9 @@ extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         },
         WM_TIMER => match w.0 {
             TIMER_PLAY => app.play_tick(),
+            TIMER_CSS => app.run_code(false),
+            TIMER_JS => app.run_code(true),
+            TIMER_TRAIL => app.trail_tick(),
             TIMER_THEME => {
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_THEME) };
                 app.apply_theme();

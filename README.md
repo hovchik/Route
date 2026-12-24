@@ -1,6 +1,7 @@
 # Skiff
 
-A small Windows browser in Rust that can record what you do on a website and repeat it on a schedule.
+A small Windows browser in Rust that can record what you do on a website and repeat it on a schedule, with
+developer tools that build on those recordings.
 The window, tabs and toolbar are native Windows controls. Pages run in
 Microsoft Edge WebView2, so they get Chromium's compatibility, sandbox and automatic security updates.
 
@@ -62,6 +63,34 @@ and choose when it runs: only by hand, once, every hour, every day or on chosen 
 
 While a tab is recorded or run, links for new tabs open in the same tab, and site permissions are refused in runs.
 
+## Lab
+
+Four developer tools beside the page (Ctrl+Shift+L). They add to the engine's own tools (F12), which apps cannot extend.
+
+- **Live code:** CSS shows in the page while you type. JavaScript runs when you pause, by default in a freshly loaded
+  page. Choose a macro to bring the page back to the same spot first. The code belongs to the tab in front, is not put
+  into other sites, and is not saved when you close the window.
+- **Break test:** replays a macro and breaks one thing each time: a request of a script fails, it takes 4 seconds
+  longer, or a click is a double click. The list says which ones the page handled badly. It tries at most 8 requests
+  and 8 clicks.
+- **Data trail:** enter a value you will type, and see which requests, cookies and storage hold it, and which other
+  sites get it. It also finds the value as Base64, hex, MD5, SHA-1 and SHA-256.
+- **Twin run:** runs a macro on its own site and on another copy of it, such as the local and the live one, and lists
+  the differences in text, requests, errors and speed.
+
+What to know before relying on them:
+
+- **Replays are real** clicks and submissions. Break test and Twin run ask first for sites that are not on this PC. All
+  tools ask before replaying steps that look like buying, sending or deleting, with the same limits as in macros.
+- **Runs are not reset.** What one run saves on the server, in cookies or in storage is there in the next one.
+- **Verdicts are hints.** Break test compares the visible text, requests and errors with a normal run. Numbers in
+  texts are ignored, so a wrong total is not noticed. Twin run takes a part of an address
+  that is only a number for an id, and ignores which number it is.
+- **Data trail misses** values the site encrypts, compresses or changes, texts longer than a million characters,
+  and what service workers, web workers and IndexedDB hold. Not finding a value is no proof that it stays on the site.
+- In a private window, the Lab runs macros in that window, with its sign-ins.
+- Live code and the text comparison do not reach into embedded pages.
+
 ## Shortcuts
 
 | Keys | Action |
@@ -73,6 +102,7 @@ While a tab is recorded or run, links for new tabs open in the same tab, and sit
 | Ctrl+J | Downloads |
 | Ctrl+Shift+Delete | Delete browsing data |
 | Ctrl+Shift+M | Macros |
+| Ctrl+Shift+L | Lab |
 | F12, Ctrl+Shift+I | Developer tools |
 | Ctrl+Shift+C / Ctrl+Shift+J | Inspect an element / console |
 | Alt+F | Menu |
@@ -88,6 +118,7 @@ WebView2 was chosen over Servo (many sites break) and a Chromium fork (security 
 - `src/macros.rs`: what a macro is and when it runs, with tests.
 - `src/engine.rs`: talks to the page and the pages embedded in it.
 - `src/automation.rs`, `src/recorder.js`, `src/replay.js`, `src/page.js`: recording and running.
+- `src/tools.rs`: the Lab. `src/lab.rs`: what its results mean, with tests.
 - `src/store.rs`: macro files, Task Scheduler and notifications.
 - `src/main.rs`: the window and the engine. `src/panel.rs`: the side panel and new-tab page. `src/ui.rs`: drawing.
 
@@ -100,4 +131,4 @@ sent, so a request filter stops that as well.
 Not included: sync, extensions, password manager, bookmarks and session restore.
 
 Only Windows is supported. The window, the scheduler and the engine (WebView2) exist only there, so macOS and Linux
-would need their own versions of everything except `src/policy.rs` and `src/macros.rs`.
+would need their own versions of everything except `src/policy.rs`, `src/macros.rs` and `src/lab.rs`.

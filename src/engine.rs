@@ -22,6 +22,19 @@ fn go_on(task: &Rc<Task>) {
     }
 }
 
+/// An answer that comes later: what to call with it, and what to await for it.
+pub fn later<T: 'static>() -> (impl FnOnce(T) + 'static, impl Future<Output = T>) {
+    let slot = Rc::new(RefCell::new(None));
+    let (task, put) = (CURRENT.with_borrow(Clone::clone), slot.clone());
+    let answer = move |value| {
+        put.replace(Some(value));
+        if let Some(task) = task {
+            go_on(&task);
+        }
+    };
+    (answer, poll_fn(move |_| slot.take().map_or(Poll::Pending, Poll::Ready)))
+}
+
 pub fn spawn(work: impl Future<Output = ()> + 'static) {
     go_on(&Rc::new(Task(RefCell::new(Some(Box::pin(work))))));
 }
@@ -74,22 +87,42 @@ pub struct Chooser {
 pub enum Event {
     Recorded(String),
     Chooser(Chooser),
+    /// Session, name and details of something a tool of the Lab watches.
+    Seen(String, &'static str, Value),
 }
+
+/// What an engine is opened for, besides finding and using elements.
+#[derive(Default)]
+pub struct Want {
+    /// This script runs in every page of the tab, in a script world the pages cannot see.
+    pub recorder: Option<String>,
+    /// Skiff answers when a page asks for a file, not the page's own dialog.
+    pub files: bool,
+    /// Tell about requests, errors and messages.
+    pub watch: bool,
+    /// Requests of scripts wait until they are told to go on.
+    pub hold: bool,
+}
+
+const WATCHED: [&str; 10] = ["Network.requestWillBeSent", "Network.requestWillBeSentExtraInfo", "Network.responseReceived",
+    "Network.loadingFinished", "Network.loadingFailed", "Network.webSocketCreated", "Network.webSocketFrameSent",
+    "Runtime.exceptionThrown", "Page.javascriptDialogOpening", "Fetch.requestPaused"];
 
 pub struct Engine {
     web: ICoreWebView2,
-    recorder: Option<String>,
+    want: Want,
     script: RefCell<Option<Value>>,
     sessions: RefCell<Vec<Session>>,
     events: RefCell<Vec<(ICoreWebView2DevToolsProtocolEventReceiver, i64)>>,
+    closed: Cell<bool>,
 }
 
 impl Engine {
-    /// With `recorder`, that script runs in every page of the tab, in a script world the pages cannot see.
-    pub fn open(web: &ICoreWebView2, recorder: Option<String>, tell: impl Fn(Event) + 'static) -> Result<Rc<Engine>> {
-        let engine = Rc::new(Engine { web: web.clone(), recorder, script: RefCell::default(), sessions: RefCell::default(), events: RefCell::default() });
+    pub fn open(web: &ICoreWebView2, want: Want, tell: impl Fn(Event) + 'static) -> Result<Rc<Engine>> {
+        let engine = Rc::new(Engine { web: web.clone(), want, script: RefCell::default(), sessions: RefCell::default(), events: RefCell::default(), closed: Cell::default() });
         let tell = Rc::new(tell);
-        for name in ["Target.attachedToTarget", "Target.detachedFromTarget", "Page.fileChooserOpened", "Runtime.bindingCalled"] {
+        let watched = if engine.want.watch { &WATCHED[..] } else { &[] };
+        for name in ["Target.attachedToTarget", "Target.detachedFromTarget", "Page.fileChooserOpened", "Runtime.bindingCalled"].into_iter().chain(watched.iter().copied()) {
             let (e, tell) = (engine.clone(), tell.clone());
             let handler = DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
                 let Some(args) = args else { return Ok(()) };
@@ -116,19 +149,23 @@ impl Engine {
         Ok(engine)
     }
 
-    fn heard(self: &Rc<Self>, name: &str, session: String, event: Value, tell: &dyn Fn(Event)) {
+    fn heard(self: &Rc<Self>, name: &'static str, session: String, event: Value, tell: &dyn Fn(Event)) {
         let word = |v: &Value| v.as_str().unwrap_or_default().to_string();
         match name {
             "Target.attachedToTarget" => {
                 let id = word(&event["sessionId"]);
                 self.sessions.borrow_mut().push(Session { id: id.clone(), target: word(&event["targetInfo"]["targetId"]), parent: session });
                 let e = self.clone();
-                spawn(async move { e.prepare(&id).await; });
+                spawn(async move {
+                    e.prepare(&id).await;
+                    e.call(&id, "Runtime.runIfWaitingForDebugger", json!({})).await;
+                });
             }
             "Target.detachedFromTarget" => self.sessions.borrow_mut().retain(|s| event["sessionId"] != s.id.as_str()),
             "Page.fileChooserOpened" => tell(Event::Chooser(Chooser {
                 session, frame: word(&event["frameId"]), node: event["backendNodeId"].clone(), many: event["mode"] == "selectMultiple" })),
             _ if event["name"] == "skiffRec" => tell(Event::Recorded(word(&event["payload"]))),
+            _ if name != "Runtime.bindingCalled" => tell(Event::Seen(session, name, event)),
             _ => {}
         }
     }
@@ -137,10 +174,20 @@ impl Engine {
     pub async fn prepare(&self, session: &str) -> bool {
         self.call(session, "Page.enable", json!({})).await;
         // The page's own file dialog would wait for a person during a run, and would not tell the path while recording.
-        self.call(session, "Page.setInterceptFileChooserDialog", json!({ "enabled": true })).await;
-        self.call(session, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true,
+        if self.want.files {
+            self.call(session, "Page.setInterceptFileChooserDialog", json!({ "enabled": true })).await;
+        }
+        if self.want.watch {
+            self.call(session, "Network.enable", json!({ "maxPostDataSize": 100_000 })).await;
+            self.call(session, "Runtime.enable", json!({})).await;
+        }
+        if self.want.hold {
+            self.call(session, "Fetch.enable", json!({ "patterns": [{ "resourceType": "XHR" }, { "resourceType": "Fetch" }] })).await;
+        }
+        // While watching, embedded pages wait for that, so that nothing they do at the start is missed.
+        self.call(session, "Target.setAutoAttach", json!({ "autoAttach": true, "waitForDebuggerOnStart": self.want.watch, "flatten": true,
             "filter": [{ "type": "iframe" }] })).await;
-        let Some(source) = &self.recorder else { return true };
+        let Some(source) = &self.want.recorder else { return true };
         self.call(session, "Runtime.enable", json!({})).await;
         self.call(session, "Runtime.addBinding", json!({ "name": "skiffRec", "executionContextName": "skiff" })).await;
         let added = self.call(session, "Page.addScriptToEvaluateOnNewDocument",
@@ -155,6 +202,7 @@ impl Engine {
 
     /// Lets go of the tab. The sessions of embedded pages take their own scripts with them.
     pub fn close(&self) {
+        self.closed.set(true);
         for (receiver, token) in self.events.take() {
             let _ = unsafe { receiver.remove_DevToolsProtocolEventReceived(token) };
         }
@@ -163,8 +211,16 @@ impl Engine {
         if let Some(id) = self.script.take() {
             off("Page.removeScriptToEvaluateOnNewDocument", json!({ "identifier": id }));
         }
-        if self.recorder.is_some() {
+        if self.want.recorder.is_some() {
             off("Runtime.removeBinding", json!({ "name": "skiffRec" }));
+        }
+        if self.want.hold {
+            off("Fetch.disable", json!({}));
+        }
+        if self.want.watch {
+            off("Network.disable", json!({}));
+        }
+        if self.want.watch || self.want.recorder.is_some() {
             off("Runtime.disable", json!({}));
         }
         off("Target.setAutoAttach", json!({ "autoAttach": false, "waitForDebuggerOnStart": false, "flatten": true }));
@@ -173,20 +229,23 @@ impl Engine {
     }
 
     pub async fn call(&self, session: &str, method: &str, params: Value) -> Option<Value> {
-        let slot: Rc<RefCell<Option<Option<Value>>>> = Rc::default();
-        let (task, put) = (CURRENT.with_borrow(Clone::clone), slot.clone());
-        start_call(&self.web, session, method, params, move |answer| {
-            put.replace(Some(answer));
-            if let Some(task) = task {
-                go_on(&task);
-            }
-        }).ok()?;
-        poll_fn(move |_| slot.take().map_or(Poll::Pending, Poll::Ready)).await
+        // Work that was under way must not switch things on again.
+        if self.closed.get() {
+            return None;
+        }
+        let (put, answer) = later();
+        start_call(&self.web, session, method, params, put).ok()?;
+        answer.await
     }
 
     /// Sends input to the tab. The engine passes it on to the embedded page under it, or the one with the focus.
     pub fn input(&self, method: &str, params: Value) {
-        let _ = start_call(&self.web, "", method, params, |_| {});
+        self.tell("", method, params);
+    }
+
+    /// Like `call`, for when the answer does not matter.
+    pub fn tell(&self, session: &str, method: &str, params: Value) {
+        let _ = start_call(&self.web, session, method, params, |_| {});
     }
 
     /// The page of that session first, then what is embedded in it and runs in the same process.

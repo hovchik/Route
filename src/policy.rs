@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::Duration;
 
-const SEARCH: &str = "https://duckduckgo.com/?q=";
+pub const SEARCH: &str = "https://duckduckgo.com/?q=";
 pub const SLEEP_AFTER: Duration = Duration::from_secs(60);
 pub const UNLOAD_AFTER: Duration = Duration::from_secs(30 * 60);
 
@@ -66,7 +66,7 @@ pub fn host_of(url: &str) -> &str {
     split_port(authority.rsplit('@').next().unwrap_or("")).0
 }
 
-fn is_loopback(host: &str) -> bool {
+pub fn is_loopback(host: &str) -> bool {
     host == "localhost"
         || host.ends_with(".localhost")
         || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
@@ -141,6 +141,7 @@ pub enum Command {
     DevTools,
     Inspect,
     Console,
+    Lab,
 }
 
 pub fn command_for(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Command> {
@@ -168,6 +169,7 @@ pub fn command_for(vk: u32, ctrl: bool, shift: bool, alt: bool) -> Option<Comman
         (false, false, false, 0x7B) | (true, true, false, 0x49) => DevTools, // F12, Ctrl+Shift+I
         (true, true, false, 0x43) => Inspect,                       // Ctrl+Shift+C
         (true, true, false, 0x4A) => Console,                       // Ctrl+Shift+J
+        (true, true, false, 0x4C) => Lab,                           // Ctrl+Shift+L
         _ => return None,
     })
 }
